@@ -1,0 +1,42 @@
+# Web Framework
+flask>=3.0.0
+flask-cors>=4.0.0
+gunicorn>=21.0.0
+
+# WhatsApp & HTTP
+requests>=2.31.0
+
+# Environment Variables
+python-dotenv>=1.0.0
+
+# OpenAI (compatible with Python 3.13)
+openai>=1.0.0
+
+# Core LangChain & LLM (use newer versions for Python 3.13 compatibility)
+langchain>=0.3.10
+langchain-core>=0.3.21
+langchain-openai>=0.2.10
+langchain-mongodb>=0.2.0
+
+# LangGraph for agent orchestration
+langgraph>=0.2.50
+
+# MongoDB
+pymongo>=4.10.0
+
+# Pydantic (compatible with Python 3.13)
+pydantic>=2.10.0
+
+# Async support
+aiohttp>=3.10.0
+httpx>=0.27.0
+
+# Data processing (use versions with pre-built wheels)
+pandas>=2.0.0
+numpy>=1.24.0
+
+# JSON handling
+jsonschema>=4.21.0
+
+# Optional: Logging
+python-json-logger>=2.0.7
