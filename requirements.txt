@@ -40,3 +40,11 @@ jsonschema>=4.21.0
 
 # Optional: Logging
 python-json-logger>=2.0.7
+
+# =============================================================================
+# WhatsApp MongoDB ReAct Chatbot - Dependencies
+# =============================================================================
+
+
+# Type Hints
+typing-extensions>=4.0.0
