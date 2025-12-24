@@ -8,9 +8,6 @@ Services:
     - whatsapp_service: WhatsApp Business API interactions
     - session_manager: User session management  
     - chatbot_service: Chatbot wrapper and initialization
-
-Usage:
-    from services import get_whatsapp_service, get_session_manager, get_chatbot
 """
 
 from services.whatsapp_service import (
@@ -31,14 +28,11 @@ from services.chatbot_service import (
 )
 
 __all__ = [
-    # WhatsApp
     'WhatsAppService',
     'WhatsAppError',
     'get_whatsapp_service',
-    # Sessions
     'SessionManager',
     'get_session_manager',
-    # Chatbot
     'ChatbotError',
     'get_chatbot',
     'reset_chatbot',
