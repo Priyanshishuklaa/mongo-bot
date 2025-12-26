@@ -30,6 +30,7 @@ from utils.logger import get_logger
 from utils.date_helper import DateHelper
 from core.schema_discovery import SchemaDiscovery
 from core.mongo_encoder import serialize_doc
+from core.response_formatter import ResponseFormatter
 
 logger = get_logger(__name__)
 
@@ -102,6 +103,10 @@ class ReActMongoAgent:
             max_tokens=self.config.azure_openai.max_tokens
         )
         logger.info("✅ LLM initialized")
+        
+        # Response formatter (LLM-powered)
+        self.response_formatter = ResponseFormatter(self.llm)
+        logger.info("✅ Response formatter initialized")
         
         # Build state graph
         self.graph = self._build_graph()
@@ -533,65 +538,19 @@ Generate a corrected pipeline. JSON ONLY."""
         return state
     
     def format_node(self, state: AgentState) -> AgentState:
-        """FORMAT: Create user-friendly response."""
-        if state['result_count'] > 0:
-            parts = [f"*Your Question:* {state['user_query']}"]
-            
-            # Add date range if applicable
-            if state.get('date_info', {}).get('has_date'):
-                di = state['date_info']
-                parts.append(f"*Date Range:* {di['start_date'].strftime('%Y-%m-%d')} to {di['end_date'].strftime('%Y-%m-%d')}")
-            
-            parts.append(f"*Found {state['result_count']} result(s):*\n")
-            
-            # Determine how many results to show based on result complexity
-            # Simple results (1-2 fields) can show more, complex results show fewer
-            first_result = state['query_result'][0] if state['query_result'] else {}
-            field_count = len([k for k in first_result.keys() if not k.startswith('_')])
-            
-            if field_count <= 2:
-                # Simple results (like just names) - show up to 50
-                max_results = 50
-            elif field_count <= 5:
-                # Medium complexity - show up to 20
-                max_results = 20
-            else:
-                # Complex results - show up to 10
-                max_results = 10
-            
-            # Check if it's a simple list (single field per result)
-            is_simple_list = field_count <= 2
-            
-            if is_simple_list and state['result_count'] > 20:
-                # For simple lists with many results, use compact format
-                parts.append("───────────────")
-                for i, doc in enumerate(state['query_result'][:max_results], 1):
-                    # Get the first non-id value
-                    display_value = None
-                    for key, value in doc.items():
-                        if key not in ['_id', '__v'] and value is not None:
-                            display_value = f"{i}. {value}"
-                            break
-                    if display_value:
-                        parts.append(display_value)
-                parts.append("───────────────")
-            else:
-                # Standard format for complex results
-                for i, doc in enumerate(state['query_result'][:max_results], 1):
-                    parts.append(f"───  Result {i} ───")
-                    self._format_doc(doc, parts)
-                    parts.append("")
-            
-            if state['result_count'] > max_results:
-                parts.append(f"\n... and {state['result_count'] - max_results} more results")
-                parts.append("💡 *Tip:* Ask for specific filters to narrow down results.")
-            
-            state['final_response'] = "\n".join(parts)
-        elif state['error_message']:
-            state['final_response'] = f"❌ Error: {state['error_message']}"
-        else:
-            state['final_response'] = "❌ No results found after all attempts."
+        """FORMAT: Create user-friendly response using LLM."""
         
+        # Use LLM-powered formatter for natural responses
+        formatted_response = self.response_formatter.format_response(
+            user_query=state['user_query'],
+            results=state['query_result'],
+            result_count=state['result_count'],
+            collection=state['selected_collection'],
+            date_info=state.get('date_info'),
+            error=state['error_message'] if state['error_message'] and state['result_count'] == 0 else None
+        )
+        
+        state['final_response'] = formatted_response
         return state
     
     def _format_doc(self, doc: Dict, parts: List[str], indent: int = 0):
@@ -688,6 +647,11 @@ Generate a corrected pipeline. JSON ONLY."""
         if self._is_greeting(query):
             return self._get_greeting()
         
+        # Handle meta queries (about database structure)
+        meta_response = self._handle_meta_query(query)
+        if meta_response:
+            return meta_response
+        
         # Validate if it's a database query
         is_valid, invalid_response = self._is_valid_db_query(query)
         if not is_valid:
@@ -719,6 +683,79 @@ Generate a corrected pipeline. JSON ONLY."""
         except Exception as e:
             logger.error(f"Chat error: {e}", exc_info=True)
             return f"❌ Error: {str(e)}"
+    
+    def _handle_meta_query(self, query: str) -> Optional[str]:
+        """
+        Handle meta queries about database structure.
+        
+        Args:
+            query: User query
+        
+        Returns:
+            Response string if meta query, None otherwise
+        """
+        query_lower = query.lower().strip()
+        
+        # Collection names query
+        collection_patterns = [
+            'collection name', 'collection list', 'list collection',
+            'show collection', 'all collection', 'give collection',
+            'what collection', 'which collection', 'available collection',
+            'database structure', 'db structure', 'schema',
+            'what tables', 'show tables', 'list tables'
+        ]
+        
+        if any(pattern in query_lower for pattern in collection_patterns):
+            collections = self.schema.collection_list
+            
+            if not collections:
+                return "❌ No collections found in the database."
+            
+            lines = [f"📁 *Database Collections* ({len(collections)} total)\n"]
+            for i, coll in enumerate(sorted(collections), 1):
+                # Get document count if available
+                count = self.schema.get_collection_count(coll)
+                if count > 0:
+                    lines.append(f"{i}. *{coll}* ({count:,} docs)")
+                else:
+                    lines.append(f"{i}. *{coll}*")
+            
+            lines.append("\n💡 Ask about any collection, e.g., \"show all salesorders\"")
+            return "\n".join(lines)
+        
+        # Field names for a specific collection
+        field_patterns = [
+            r'fields?\s+(?:in|of|for)\s+(\w+)',
+            r'(\w+)\s+fields?',
+            r'structure\s+(?:of|for)\s+(\w+)',
+            r'what.+(?:in|inside)\s+(\w+)',
+        ]
+        
+        for pattern in field_patterns:
+            match = re.search(pattern, query_lower)
+            if match:
+                coll_name = match.group(1)
+                # Find matching collection
+                matching = [c for c in self.schema.collection_list if coll_name in c.lower()]
+                if matching:
+                    coll = matching[0]
+                    fields = self.schema.get_collection_fields(coll)
+                    if fields:
+                        lines = [f"📋 *Fields in {coll}*\n"]
+                        for field in sorted(fields)[:30]:  # Limit to 30 fields
+                            if not field.startswith('_'):
+                                lines.append(f"• {field}")
+                        if len(fields) > 30:
+                            lines.append(f"\n... and {len(fields) - 30} more fields")
+                        return "\n".join(lines)
+        
+        # Database info
+        if any(x in query_lower for x in ['database name', 'db name', 'which database', 'what database']):
+            db_name = self.config.mongodb.database_name
+            coll_count = len(self.schema.collection_list)
+            return f"🗄️ *Database:* {db_name}\n📁 *Collections:* {coll_count}"
+        
+        return None
     
     def _is_greeting(self, query: str) -> bool:
         """Check if query is a greeting."""
