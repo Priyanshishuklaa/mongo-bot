@@ -3,6 +3,7 @@ Routes Module
 =============
 
 Defines all Flask routes (endpoints) for the application.
+Includes whitelist authentication for WhatsApp messages.
 """
 
 from datetime import datetime
@@ -11,6 +12,7 @@ from flask import Blueprint, request, jsonify, Flask
 from services.whatsapp_service import get_whatsapp_service, WhatsAppError
 from services.session_manager import get_session_manager
 from services.chatbot_service import get_chatbot, ChatbotError
+from auth.whitelist import get_whitelist_auth, get_unauthorized_message
 from utils.message_formatter import (
     format_for_whatsapp,
     format_schema_message,
@@ -26,6 +28,7 @@ logger = get_logger(__name__)
 webhook_bp = Blueprint('webhook', __name__)
 api_bp = Blueprint('api', __name__)
 health_bp = Blueprint('health', __name__)
+admin_bp = Blueprint('admin', __name__)
 
 
 # =============================================================================
@@ -49,19 +52,29 @@ def verify_webhook():
 
 @webhook_bp.route('/webhook', methods=['POST'])
 def handle_webhook():
-    """Handle incoming WhatsApp messages."""
+    """Handle incoming WhatsApp messages with whitelist authentication."""
     try:
         data = request.get_json()
         logger.info("📨 Received webhook")
         
         wa_service = get_whatsapp_service()
         session_manager = get_session_manager()
+        whitelist_auth = get_whitelist_auth()
         
         messages = wa_service.parse_webhook_payload(data)
         
         for msg in messages:
             from_number = msg['from_number']
             
+            # ============================================
+            # WHITELIST AUTHENTICATION CHECK
+            # ============================================
+            if not whitelist_auth.is_authorized(from_number):
+                logger.warning(f"🚫 Unauthorized access attempt from: {from_number}")
+                wa_service.send_message(from_number, get_unauthorized_message())
+                continue  # Skip processing this message
+            
+            # Process authorized messages
             if msg['message_type'] == 'text':
                 user_message = msg['body'] or ''
                 logger.info(f"💬 From {from_number}: {user_message[:50]}...")
@@ -78,7 +91,7 @@ def handle_webhook():
 
 
 def _process_text_message(from_number, message, wa_service, session_manager):
-    """Process a text message from a user."""
+    """Process a text message from an authorized user."""
     message_lower = message.lower().strip()
     
     # Special commands
@@ -153,6 +166,84 @@ def get_sessions():
 
 
 # =============================================================================
+# ADMIN ROUTES (Whitelist Management)
+# =============================================================================
+
+@admin_bp.route('/admin/whitelist', methods=['GET'])
+def get_whitelist():
+    """Get whitelist status and numbers."""
+    auth = get_whitelist_auth()
+    return jsonify(auth.get_status()), 200
+
+
+@admin_bp.route('/admin/whitelist/add', methods=['POST'])
+def add_to_whitelist():
+    """Add phone number(s) to whitelist."""
+    data = request.get_json()
+    
+    # Accept single number or list
+    numbers = data.get('numbers') or data.get('number')
+    if not numbers:
+        return jsonify({"error": "numbers or number field required"}), 400
+    
+    if isinstance(numbers, str):
+        numbers = [numbers]
+    
+    auth = get_whitelist_auth()
+    added = auth.add_numbers(numbers)
+    
+    return jsonify({
+        "status": "success",
+        "added": added,
+        "total_whitelisted": auth.get_whitelist_count()
+    }), 200
+
+
+@admin_bp.route('/admin/whitelist/remove', methods=['POST'])
+def remove_from_whitelist():
+    """Remove phone number from whitelist."""
+    data = request.get_json()
+    number = data.get('number')
+    
+    if not number:
+        return jsonify({"error": "number field required"}), 400
+    
+    auth = get_whitelist_auth()
+    removed = auth.remove_number(number)
+    
+    return jsonify({
+        "status": "success",
+        "removed": removed,
+        "total_whitelisted": auth.get_whitelist_count()
+    }), 200
+
+
+@admin_bp.route('/admin/whitelist/toggle', methods=['POST'])
+def toggle_whitelist():
+    """Enable or disable whitelist checking."""
+    data = request.get_json()
+    enabled = data.get('enabled', True)
+    
+    auth = get_whitelist_auth()
+    auth.set_enabled(enabled)
+    
+    return jsonify({
+        "status": "success",
+        "whitelist_enabled": auth.enabled
+    }), 200
+
+
+@admin_bp.route('/admin/unauthorized-attempts', methods=['GET'])
+def get_unauthorized_attempts():
+    """Get list of unauthorized access attempts."""
+    auth = get_whitelist_auth()
+    return jsonify({
+        "attempts": auth.get_unauthorized_attempts(),
+        "count": len(auth.get_unauthorized_attempts())
+    }), 200
+
+
+# =============================================================================
 # HEALTH ROUTES
 # =============================================================================
 
@@ -163,10 +254,14 @@ def health_check():
         bot = get_chatbot()
         bot.mongo_client.admin.command('ping')
         
+        auth = get_whitelist_auth()
+        
         return jsonify({
             "status": "healthy",
             "database": config.mongodb.database_name,
             "collections": len(bot.schema.collection_list),
+            "whitelist_enabled": auth.enabled,
+            "whitelisted_numbers": auth.get_whitelist_count(),
             "timestamp": datetime.now().isoformat()
         }), 200
     except Exception as e:
@@ -180,17 +275,13 @@ def readiness_check():
 
 
 # =============================================================================
-# REGISTER ROUTES FUNCTION
+# REGISTER ROUTES
 # =============================================================================
 
 def register_routes(app: Flask) -> None:
-    """
-    Register all route blueprints with Flask app.
-    
-    Args:
-        app: Flask application instance
-    """
+    """Register all route blueprints with Flask app."""
     app.register_blueprint(webhook_bp)
     app.register_blueprint(api_bp)
     app.register_blueprint(health_bp)
-    logger.info("✅ Routes registered")
+    app.register_blueprint(admin_bp)
+    logger.info("✅ Routes registered (with whitelist auth)")
