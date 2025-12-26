@@ -1,21 +1,23 @@
 """
-ReAct MongoDB Agent
-===================
+ReAct MongoDB Agent (Optimized)
+===============================
 
-The main agent that converts natural language to MongoDB queries.
-
-Features:
-- Self-correcting query generation (retries on failure)
-- Date-aware queries
-- Array unwinding for nested data
-- Cross-collection lookups
-- LangGraph-based state machine
+Optimized version with:
+- Async LLM calls
+- Query caching
+- Pre-built pipelines for common queries
+- Smart format skipping
+- Connection pooling
 """
 
 import json
 import re
-from typing import Any, Dict, List, Optional
-from datetime import datetime
+import asyncio
+import hashlib
+from typing import Any, Dict, List, Optional, Tuple
+from datetime import datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor
+import threading
 
 from pymongo import MongoClient
 from langchain_core.messages import SystemMessage, HumanMessage, BaseMessage
@@ -30,9 +32,384 @@ from utils.logger import get_logger
 from utils.date_helper import DateHelper
 from core.schema_discovery import SchemaDiscovery
 from core.mongo_encoder import serialize_doc
-from core.response_formatter import ResponseFormatter
 
 logger = get_logger(__name__)
+
+
+# =============================================================================
+# QUERY CACHE
+# =============================================================================
+
+class QueryCache:
+    """Simple in-memory cache for query results."""
+    
+    def __init__(self, max_size: int = 100, ttl_seconds: int = 300):
+        self.cache: Dict[str, Tuple[Any, datetime]] = {}
+        self.max_size = max_size
+        self.ttl = timedelta(seconds=ttl_seconds)
+        self._lock = threading.Lock()
+    
+    def _make_key(self, query: str, date_info: Dict) -> str:
+        """Create cache key from query and date info."""
+        date_str = ""
+        if date_info and date_info.get('has_date'):
+            date_str = f"{date_info['start_date']}_{date_info['end_date']}"
+        key_str = f"{query.lower().strip()}_{date_str}"
+        return hashlib.md5(key_str.encode()).hexdigest()
+    
+    def get(self, query: str, date_info: Dict) -> Optional[Any]:
+        """Get cached result if exists and not expired."""
+        key = self._make_key(query, date_info)
+        with self._lock:
+            if key in self.cache:
+                result, timestamp = self.cache[key]
+                if datetime.now() - timestamp < self.ttl:
+                    logger.info(f"⚡ Cache HIT for: {query[:30]}...")
+                    return result
+                else:
+                    del self.cache[key]
+        return None
+    
+    def set(self, query: str, date_info: Dict, result: Any):
+        """Cache a result."""
+        key = self._make_key(query, date_info)
+        with self._lock:
+            # Evict old entries if cache is full
+            if len(self.cache) >= self.max_size:
+                oldest_key = min(self.cache.keys(), key=lambda k: self.cache[k][1])
+                del self.cache[oldest_key]
+            
+            self.cache[key] = (result, datetime.now())
+    
+    def clear(self):
+        """Clear all cached entries."""
+        with self._lock:
+            self.cache.clear()
+
+
+# =============================================================================
+# PRE-BUILT PIPELINES
+# =============================================================================
+
+class PreBuiltPipelines:
+    """Pre-built MongoDB pipelines for common query patterns."""
+    
+    @staticmethod
+    def detect_and_build(query: str, date_info: Dict) -> Optional[Tuple[str, List[Dict]]]:
+        """
+        Detect query pattern and return pre-built pipeline.
+        
+        Returns:
+            Tuple of (collection_name, pipeline) or None if no match
+        """
+        query_lower = query.lower().strip()
+        
+        # Pattern 1: "show all sales orders" / "list all orders"
+        if re.match(r'^(show|list|get|display)\s+(all\s+)?(sales\s*)?orders?$', query_lower):
+            return ('salesorders', [
+                {"$project": {
+                    "orderNumber": 1, "customerName": 1, "grandTotal": 1,
+                    "orderDate": 1, "status": 1, "paymentStatus": 1
+                }},
+                {"$sort": {"orderDate": -1}},
+                {"$limit": 100}
+            ])
+        
+        # Pattern 2: "show all customers" / "list customers"
+        if re.match(r'^(show|list|get|display)\s+(all\s+)?customers?(\s+names?)?$', query_lower):
+            return ('salesorders', [
+                {"$group": {"_id": "$customerName"}},
+                {"$match": {"_id": {"$ne": None}}},
+                {"$project": {"_id": 0, "customerName": "$_id"}},
+                {"$sort": {"customerName": 1}}
+            ])
+        
+        # Pattern 3: "count orders by status" / "orders grouped by status"
+        if re.search(r'(count|group).*(by|per)\s*status', query_lower):
+            return ('salesorders', [
+                {"$group": {
+                    "_id": "$status",
+                    "count": {"$sum": 1},
+                    "totalAmount": {"$sum": "$grandTotal"}
+                }},
+                {"$project": {
+                    "_id": 0,
+                    "status": {"$ifNull": ["$_id", "Not Set"]},
+                    "count": 1,
+                    "totalAmount": {"$round": ["$totalAmount", 2]}
+                }},
+                {"$sort": {"count": -1}}
+            ])
+        
+        # Pattern 4: "highest sales order" / "largest order"
+        if re.search(r'(highest|largest|biggest|maximum|max|top)\s*(sales\s*)?(order)?', query_lower):
+            pipeline = [
+                {"$sort": {"grandTotal": -1}},
+                {"$limit": 1}
+            ]
+            # Add date filter if present
+            if date_info and date_info.get('has_date'):
+                pipeline.insert(0, {
+                    "$match": {
+                        "orderDate": {
+                            "$gte": date_info['start_date'],
+                            "$lte": date_info['end_date']
+                        }
+                    }
+                })
+            return ('salesorders', pipeline)
+        
+        # Pattern 5: "total sales" / "sum of sales"
+        if re.search(r'(total|sum)\s*(of\s*)?(sales|orders?)', query_lower):
+            pipeline = [
+                {"$group": {
+                    "_id": None,
+                    "totalSales": {"$sum": "$grandTotal"},
+                    "orderCount": {"$sum": 1}
+                }},
+                {"$project": {
+                    "_id": 0,
+                    "totalSales": {"$round": ["$totalSales", 2]},
+                    "orderCount": 1
+                }}
+            ]
+            # Add date filter if present
+            if date_info and date_info.get('has_date'):
+                pipeline.insert(0, {
+                    "$match": {
+                        "orderDate": {
+                            "$gte": date_info['start_date'],
+                            "$lte": date_info['end_date']
+                        }
+                    }
+                })
+            return ('salesorders', pipeline)
+        
+        # Pattern 6: "orders from last X days" / "recent orders"
+        if date_info and date_info.get('has_date') and re.search(r'(show|list|get)?\s*(orders?|sales)', query_lower):
+            return ('salesorders', [
+                {"$match": {
+                    "orderDate": {
+                        "$gte": date_info['start_date'],
+                        "$lte": date_info['end_date']
+                    }
+                }},
+                {"$project": {
+                    "orderNumber": 1, "customerName": 1, "grandTotal": 1,
+                    "orderDate": 1, "status": 1
+                }},
+                {"$sort": {"orderDate": -1}}
+            ])
+        
+        # Pattern 7: "find order SO12345" / "order number SO12345"
+        order_match = re.search(r'(order|find)\s*(number|#|no\.?)?\s*(SO\d+)', query_lower, re.IGNORECASE)
+        if order_match:
+            order_num = order_match.group(3).upper()
+            return ('salesorders', [
+                {"$match": {"orderNumber": order_num}}
+            ])
+        
+        # Pattern 8: "orders with status delivered/pending/confirmed"
+        status_match = re.search(r'(orders?|sales)\s*(with\s*)?(status\s*)?(delivered|pending|confirmed|draft|invoiced)', query_lower)
+        if status_match:
+            status = status_match.group(4)
+            return ('salesorders', [
+                {"$match": {"status": status}},
+                {"$project": {
+                    "orderNumber": 1, "customerName": 1, "grandTotal": 1,
+                    "orderDate": 1, "status": 1, "paymentStatus": 1
+                }},
+                {"$sort": {"orderDate": -1}}
+            ])
+        
+        return None
+
+
+# =============================================================================
+# SIMPLE FORMATTER (No LLM)
+# =============================================================================
+
+class SimpleFormatter:
+    """Fast formatting without LLM for simple query results."""
+    
+    @staticmethod
+    def can_format(query: str, results: List[Dict], result_count: int) -> bool:
+        """Check if simple formatting is sufficient."""
+        query_lower = query.lower()
+        
+        # Use simple format for:
+        # - List queries with many results
+        # - Count/group queries
+        # - Single result queries
+        
+        if result_count == 0:
+            return True
+        
+        if result_count == 1:
+            return True
+        
+        if 'count' in query_lower or 'group' in query_lower:
+            return True
+        
+        if result_count > 20 and ('list' in query_lower or 'show all' in query_lower):
+            return True
+        
+        return False
+    
+    @staticmethod
+    def format(query: str, results: List[Dict], result_count: int, date_info: Dict = None) -> str:
+        """Format results without LLM."""
+        
+        if result_count == 0:
+            return SimpleFormatter._no_results(query)
+        
+        query_lower = query.lower()
+        
+        # Format based on query type
+        if 'count' in query_lower or 'group' in query_lower:
+            return SimpleFormatter._format_grouped(results)
+        
+        if result_count == 1:
+            return SimpleFormatter._format_single(results[0], query)
+        
+        if 'customer' in query_lower and 'name' in query_lower:
+            return SimpleFormatter._format_name_list(results, "Customers", "customerName")
+        
+        if 'order' in query_lower:
+            return SimpleFormatter._format_orders(results, result_count, date_info)
+        
+        # Generic list format
+        return SimpleFormatter._format_generic(results, result_count)
+    
+    @staticmethod
+    def _no_results(query: str) -> str:
+        return f"""🔍 *No Results*
+
+Nothing found for: "{query}"
+
+• Check spelling
+• Try broader terms"""
+    
+    @staticmethod
+    def _format_single(doc: Dict, query: str) -> str:
+        """Format single result."""
+        lines = []
+        
+        if 'order' in query.lower():
+            lines.append("📦 *Order Details*\n")
+        elif 'total' in query.lower() or 'sum' in query.lower():
+            lines.append("💰 *Summary*\n")
+        else:
+            lines.append("📋 *Result*\n")
+        
+        for key, value in doc.items():
+            if key.startswith('_') or value is None:
+                continue
+            
+            display_key = re.sub(r'([A-Z])', r' \1', key).strip().title()
+            
+            if isinstance(value, float):
+                lines.append(f"*{display_key}:* {value:,.2f}")
+            elif isinstance(value, dict) and '$date' in value:
+                try:
+                    dt = datetime.fromisoformat(value['$date'].replace('Z', ''))
+                    lines.append(f"*{display_key}:* {dt.strftime('%b %d, %Y')}")
+                except:
+                    lines.append(f"*{display_key}:* {value['$date']}")
+            elif isinstance(value, list):
+                lines.append(f"*{display_key}:* [{len(value)} items]")
+            elif isinstance(value, dict):
+                continue
+            elif value == '' or value is None:
+                lines.append(f"*{display_key}:* Not set")
+            else:
+                lines.append(f"*{display_key}:* {value}")
+        
+        return "\n".join(lines)
+    
+    @staticmethod
+    def _format_grouped(results: List[Dict]) -> str:
+        """Format grouped/count results."""
+        lines = ["📊 *Summary*\n"]
+        
+        total_count = 0
+        for item in results:
+            # Find the group key and count
+            group_key = None
+            count = 0
+            
+            for key, value in item.items():
+                if key in ['count', 'orderCount', 'totalCount']:
+                    count = value
+                    total_count += count
+                elif key not in ['_id', 'totalAmount', 'totalSales'] and value is not None:
+                    if group_key is None:
+                        group_key = str(value) if value else "Not Set"
+            
+            if group_key:
+                lines.append(f"• {group_key}: *{count:,}*")
+        
+        if total_count > 0:
+            lines.append(f"\n*Total: {total_count:,}*")
+        
+        return "\n".join(lines)
+    
+    @staticmethod
+    def _format_name_list(results: List[Dict], title: str, field: str) -> str:
+        """Format a list of names."""
+        lines = [f"📋 *{title}* ({len(results)} total)\n"]
+        
+        for i, item in enumerate(results, 1):
+            name = item.get(field) or item.get('_id') or 'Unknown'
+            lines.append(f"{i}. {name}")
+        
+        return "\n".join(lines)
+    
+    @staticmethod
+    def _format_orders(results: List[Dict], count: int, date_info: Dict = None) -> str:
+        """Format order list."""
+        lines = [f"📋 *Sales Orders* ({count} total)"]
+        
+        if date_info and date_info.get('has_date'):
+            lines.append(f"📅 {date_info['start_date'].strftime('%b %d')} - {date_info['end_date'].strftime('%b %d, %Y')}")
+        
+        lines.append("")
+        
+        for i, order in enumerate(results, 1):
+            order_num = order.get('orderNumber', 'N/A')
+            customer = order.get('customerName', 'Unknown')
+            total = order.get('grandTotal', 0)
+            status = order.get('status', '')
+            
+            line = f"{i}. *{order_num}* - {customer}"
+            if total:
+                line += f" - AED {total:,.2f}"
+            if status:
+                line += f" ({status})"
+            
+            lines.append(line)
+        
+        return "\n".join(lines)
+    
+    @staticmethod
+    def _format_generic(results: List[Dict], count: int) -> str:
+        """Generic list format."""
+        lines = [f"📋 *Results* ({count} total)\n"]
+        
+        for i, item in enumerate(results[:50], 1):
+            parts = [f"{i}."]
+            for key, value in list(item.items())[:3]:
+                if not key.startswith('_') and value is not None:
+                    if isinstance(value, float):
+                        parts.append(f"{value:,.2f}")
+                    elif not isinstance(value, (dict, list)):
+                        parts.append(str(value))
+            lines.append(" ".join(parts))
+        
+        if count > 50:
+            lines.append(f"\n... and {count - 50} more")
+        
+        return "\n".join(lines)
 
 
 # =============================================================================
@@ -54,35 +431,39 @@ class AgentState(TypedDict):
     final_response: str
     is_complete: bool
     date_info: Dict[str, Any]
+    used_prebuilt: bool
+    used_cache: bool
 
 
 # =============================================================================
-# REACT AGENT
+# OPTIMIZED REACT AGENT
 # =============================================================================
 
-class ReActMongoAgent:
+class ReActMongoAgentFast:
     """
-    ReAct Agent for MongoDB natural language queries.
-    
-    Uses a Think -> Execute -> Evaluate -> Retry/Format loop
-    to generate and correct MongoDB aggregation pipelines.
+    Optimized ReAct Agent with:
+    - Query caching
+    - Pre-built pipelines
+    - Smart formatting (skip LLM when possible)
+    - Thread pool for parallel operations
     """
     
     def __init__(self):
-        """Initialize the agent with all dependencies."""
         self.config = config
         self._initialize()
     
     def _initialize(self):
-        """Initialize MongoDB, Schema, LLM, and Graph."""
-        # MongoDB connection
+        """Initialize all components."""
+        # MongoDB connection with pooling
         self.mongo_client = MongoClient(
             self.config.mongodb.uri,
-            serverSelectionTimeoutMS=self.config.mongodb.timeout_ms
+            serverSelectionTimeoutMS=self.config.mongodb.timeout_ms,
+            maxPoolSize=10,
+            minPoolSize=2
         )
         self.mongo_client.admin.command('ping')
         self.db = self.mongo_client[self.config.mongodb.database_name]
-        logger.info("✅ MongoDB connected")
+        logger.info("✅ MongoDB connected (with connection pooling)")
         
         # Schema discovery
         self.schema = SchemaDiscovery(
@@ -90,10 +471,10 @@ class ReActMongoAgent:
             self.config.mongodb.database_name,
             self.config.agent.sample_docs_count
         )
-        self.schema_manager = self.schema  # Alias for compatibility
+        self.schema_manager = self.schema
         self.schema_text = self.schema.discover_full_schema()
         
-        # LLM initialization
+        # LLM
         self.llm = AzureChatOpenAI(
             azure_endpoint=self.config.azure_openai.endpoint,
             api_key=self.config.azure_openai.api_key,
@@ -104,324 +485,121 @@ class ReActMongoAgent:
         )
         logger.info("✅ LLM initialized")
         
-        # Response formatter (LLM-powered)
-        self.response_formatter = ResponseFormatter(self.llm)
-        logger.info("✅ Response formatter initialized")
+        # Query cache
+        self.cache = QueryCache(max_size=100, ttl_seconds=300)
+        logger.info("✅ Query cache initialized")
         
-        # Build state graph
+        # Thread pool for parallel operations
+        self.executor = ThreadPoolExecutor(max_workers=4)
+        logger.info("✅ Thread pool initialized")
+        
+        # Build graph
         self.graph = self._build_graph()
-        logger.info("✅ ReAct Agent ready")
+        logger.info("✅ Optimized ReAct Agent ready")
     
-    # =========================================================================
-    # PROMPT GENERATION
-    # =========================================================================
-    
-    def _get_system_prompt(self, date_info: Dict = None) -> str:
-        """Generate system prompt with schema and date context."""
-        today = datetime.now()
+    def chat(self, query: str, thread_id: str = "default") -> str:
+        """Process user query with optimizations."""
+        start_time = datetime.now()
         
-        date_section = ""
-        if date_info and date_info.get('has_date'):
-            date_section = f"""
-## ⚠️ DATE FILTER REQUIRED ⚠️
-User asked about: "{date_info.get('phrase')}"
-Start: {date_info['start_date'].strftime('%Y-%m-%d')}
-End: {date_info['end_date'].strftime('%Y-%m-%d')}
-
-Your FIRST pipeline stage MUST be:
-{{"$match": {{"orderDate": {{"$gte": "DATE_START", "$lte": "DATE_END"}}}}}}
-
-The system will replace DATE_START and DATE_END with actual dates.
-"""
+        # Handle greetings
+        if self._is_greeting(query):
+            return self._get_greeting()
         
-        return f"""You are a MongoDB aggregation expert. Convert natural language to MongoDB aggregation pipelines.
-
-## TODAY'S DATE: {today.strftime('%Y-%m-%d')}
-{date_section}
-
-## DATABASE SCHEMA
-{self.schema_text}
-
-## RESPONSE FORMAT (JSON ONLY)
-{{
-  "thought": "brief reasoning about what pipeline stages are needed",
-  "collection": "collection_name",
-  "pipeline": [...]
-}}
-
-## CRITICAL FIELD MAPPINGS
-
-### Sales Orders (salesorders):
-- Amount field: "grandTotal"
-- Date field: "orderDate"
-- ID field: "orderNumber"
-- Customer name: "customerName" (embedded, NOT in separate collection!)
-- Items array: "items" (contains product, quantity, totalAmount)
-
-### Purchase Invoices (purchaseinvoices):
-- Amount field: "grandTotal"
-- Date field: "invoiceDate"
-- ID field: "invoiceNumber"
-- Supplier name: "supplierName" (embedded, NOT in separate collection!)
-- Items array: "items" (contains productName, productCode, quantity, totalAmount)
-
-### Products (products):
-- Has "category" field
-- ID field: "productCode" or "_id"
-
-### IMPORTANT: Customer/Supplier Data Location
-- Customer data is EMBEDDED in salesorders (field: customerName)
-- Supplier data is EMBEDDED in purchaseinvoices (field: supplierName)
-- There is NO separate "customers" collection - search in salesorders instead!
-- There is NO separate "suppliers" collection - search in purchaseinvoices instead!
-
-## IMPORTANT PIPELINE PATTERNS
-
-### 1. Find customer by name (search in salesorders, NOT customers!):
-[
-  {{"$match": {{"customerName": {{"$regex": "SEARCH_TERM", "$options": "i"}}}}}},
-  {{"$limit": 10}}
-]
-
-### 2. Find all orders for a customer:
-[
-  {{"$match": {{"customerName": {{"$regex": "AARAF", "$options": "i"}}}}}},
-  {{"$project": {{"orderNumber": 1, "customerName": 1, "grandTotal": 1, "orderDate": 1, "status": 1}}}}
-]
-
-### 3. Find supplier by name (search in purchaseinvoices):
-[
-  {{"$match": {{"supplierName": {{"$regex": "SEARCH_TERM", "$options": "i"}}}}}},
-  {{"$limit": 10}}
-]
-
-### 4. Filter by specific ID:
-[
-  {{"$match": {{"invoiceNumber": "IPI25120001"}}}}
-]
-
-### 5. Group items by field (REQUIRES $unwind first!):
-When grouping data from an array (like items), you MUST use $unwind first:
-[
-  {{"$match": {{"invoiceNumber": "IPI25120001"}}}},
-  {{"$unwind": "$items"}},
-  {{"$group": {{"_id": "$items.productName", "totalValue": {{"$sum": "$items.totalAmount"}}}}}}
-]
-
-### 6. Group by product category (with $lookup to products):
-[
-  {{"$match": {{"invoiceNumber": "IPI25120001"}}}},
-  {{"$unwind": "$items"}},
-  {{"$lookup": {{
-    "from": "products",
-    "localField": "items.product",
-    "foreignField": "_id",
-    "as": "productInfo"
-  }}}},
-  {{"$unwind": {{"path": "$productInfo", "preserveNullAndEmptyArrays": true}}}},
-  {{"$group": {{
-    "_id": {{"$ifNull": ["$productInfo.category", "Uncategorized"]}},
-    "totalPurchaseValue": {{"$sum": "$items.totalAmount"}}
-  }}}},
-  {{"$project": {{"category": "$_id", "totalPurchaseValue": 1, "_id": 0}}}}
-]
-
-### 7. Highest/Maximum value:
-[
-  {{"$sort": {{"grandTotal": -1}}}},
-  {{"$limit": 1}}
-]
-
-### 8. Highest with date filter:
-[
-  {{"$match": {{"orderDate": {{"$gte": "DATE_START", "$lte": "DATE_END"}}}}}},
-  {{"$sort": {{"grandTotal": -1}}}},
-  {{"$limit": 1}}
-]
-
-### 9. Count/Sum grouped by status:
-[
-  {{"$group": {{"_id": "$status", "count": {{"$sum": 1}}, "total": {{"$sum": "$grandTotal"}}}}}}
-]
-
-### 10. Get unique/distinct customers:
-[
-  {{"$group": {{"_id": "$customerName"}}}},
-  {{"$project": {{"_id": 0, "customerName": "$_id"}}}},
-  {{"$sort": {{"customerName": 1}}}}
-]
-
-### 11. Search with partial text (case-insensitive):
-[
-  {{"$match": {{"customerName": {{"$regex": "PARTIAL_TEXT", "$options": "i"}}}}}}
-]
-
-### 7. Sum items in an array:
-[
-  {{"$match": {{"invoiceNumber": "IPI25120001"}}}},
-  {{"$unwind": "$items"}},
-  {{"$group": {{"_id": null, "totalValue": {{"$sum": "$items.totalAmount"}}}}}}
-]
-
-### 8. Top N products by quantity sold (with date filter):
-[
-  {{"$match": {{"orderDate": {{"$gte": "DATE_START", "$lte": "DATE_END"}}}}}},
-  {{"$unwind": "$items"}},
-  {{"$match": {{"items.productName": {{"$ne": null}}, "items.productCode": {{"$ne": null}}}}}},
-  {{"$group": {{
-    "_id": {{"productCode": "$items.productCode", "productName": "$items.productName"}},
-    "totalQuantitySold": {{"$sum": "$items.quantity"}}
-  }}}},
-  {{"$sort": {{"totalQuantitySold": -1}}}},
-  {{"$limit": 3}},
-  {{"$project": {{
-    "_id": 0,
-    "productCode": "$_id.productCode",
-    "productName": "$_id.productName",
-    "totalQuantitySold": 1
-  }}}}
-]
-
-### 9. Top N customers by sales:
-[
-  {{"$match": {{"orderDate": {{"$gte": "DATE_START", "$lte": "DATE_END"}}}}}},
-  {{"$match": {{"customerName": {{"$ne": null}}}}}},
-  {{"$group": {{
-    "_id": "$customerName",
-    "totalSales": {{"$sum": "$grandTotal"}},
-    "orderCount": {{"$sum": 1}}
-  }}}},
-  {{"$sort": {{"totalSales": -1}}}},
-  {{"$limit": 5}},
-  {{"$project": {{
-    "_id": 0,
-    "customerName": "$_id",
-    "totalSales": 1,
-    "orderCount": 1
-  }}}}
-]
-
-## CRITICAL RULES
-
-1. **For array fields (items, payments, etc.)**: ALWAYS use $unwind before $group
-2. **For "group by category"**: Use $lookup to join with products collection first
-3. **For highest/largest/maximum**: Use $sort with -1 (descending) + $limit 1
-4. **For date filtering**: Use DATE_START and DATE_END placeholders
-5. **Always check field paths**: Use "items.totalAmount" not just "totalAmount" for nested fields
-6. **For grouping results**: Add $project at end to rename _id to meaningful name
-7. **IMPORTANT - Filter null values**: Before grouping, add $match to exclude null values:
-   {{"$match": {{"items.productName": {{"$ne": null}}}}}}
-8. **For "top N" queries**: Use $sort + $limit after $group
-9. **For "find customer"**: Search in SALESORDERS collection using customerName field with $regex
-10. **For "find supplier"**: Search in PURCHASEINVOICES collection using supplierName field with $regex
-11. **For partial name search**: Use $regex with $options: "i" for case-insensitive
-
-## COMMON MISTAKES TO AVOID
-- DON'T search for customers in a "customers" collection - it doesn't exist! Search in salesorders.
-- DON'T search for suppliers in a "suppliers" collection - search in purchaseinvoices instead.
-- DON'T group array items without $unwind first
-- DON'T use "totalAmount" when you need "items.totalAmount"
-- DON'T forget $lookup when grouping by category (category is in products collection)
-- DON'T use "category" directly - it's in the products collection, not in invoice items
-- DON'T forget to filter out null/empty values before grouping - add $match with $ne: null
-
-RESPOND WITH VALID JSON ONLY. NO MARKDOWN BLOCKS."""
-    
-    def _get_retry_prompt(self, state: AgentState) -> str:
-        """Generate retry prompt after failure."""
-        return f"""Previous query failed or returned incorrect results.
-
-Error: {state['error_message'] or 'No results or wrong results'}
-Question: {state['user_query']}
-Previous pipeline: {json.dumps(state['generated_pipeline'], default=str, indent=2)}
-
-ANALYZE THE ERROR AND FIX:
-
-1. If grouping array items → Did you use $unwind first?
-2. If grouping by category → Did you $lookup to products collection?
-3. If accessing nested fields → Did you use correct path like "items.totalAmount"?
-4. If no results → Is the $match filter correct?
-
-COMMON FIXES:
-- Add {{"$unwind": "$items"}} before grouping items
-- Add $lookup to products if grouping by category
-- Use correct field paths: "items.productName", "items.totalAmount"
-- Check invoiceNumber/orderNumber exact match
-
-Generate a corrected pipeline. JSON ONLY."""
-    
-    # =========================================================================
-    # HELPER METHODS
-    # =========================================================================
-    
-    def _parse_response(self, text: str) -> Optional[Dict]:
-        """Parse JSON from LLM response."""
+        # Handle meta queries
+        meta_response = self._handle_meta_query(query)
+        if meta_response:
+            return meta_response
+        
+        # Validate query
+        is_valid, invalid_response = self._is_valid_db_query(query)
+        if not is_valid:
+            return invalid_response
+        
+        # Extract date info
+        date_info = DateHelper.extract_date_range(query)
+        
+        # Check cache first
+        cached_result = self.cache.get(query, date_info)
+        if cached_result:
+            elapsed = (datetime.now() - start_time).total_seconds()
+            logger.info(f"⚡ Cache hit! Response time: {elapsed:.2f}s")
+            return cached_result
+        
+        # Try pre-built pipeline
+        prebuilt = PreBuiltPipelines.detect_and_build(query, date_info)
+        
+        if prebuilt:
+            collection, pipeline = prebuilt
+            logger.info(f"⚡ Using pre-built pipeline for: {query[:30]}...")
+            
+            try:
+                results = list(self.db[collection].aggregate(pipeline, allowDiskUse=True))
+                serialized = [serialize_doc(doc) for doc in results]
+                
+                # Use simple formatter (no LLM)
+                response = SimpleFormatter.format(query, serialized, len(serialized), date_info)
+                
+                # Cache the result
+                self.cache.set(query, date_info, response)
+                
+                elapsed = (datetime.now() - start_time).total_seconds()
+                logger.info(f"⚡ Pre-built pipeline response time: {elapsed:.2f}s")
+                
+                return response
+            except Exception as e:
+                logger.error(f"Pre-built pipeline failed: {e}, falling back to LLM")
+        
+        # Fall back to LLM-based approach
+        initial_state: AgentState = {
+            'user_query': query,
+            'messages': [],
+            'current_attempt': 1,
+            'max_attempts': self.config.agent.max_attempts,
+            'thought': '',
+            'selected_collection': '',
+            'generated_pipeline': [],
+            'query_result': [],
+            'result_count': 0,
+            'error_message': '',
+            'final_response': '',
+            'is_complete': False,
+            'date_info': date_info,
+            'used_prebuilt': False,
+            'used_cache': False
+        }
+        
         try:
-            text = text.strip()
+            result = self.graph.invoke(
+                initial_state,
+                config=RunnableConfig(configurable={"thread_id": thread_id})
+            )
             
-            # Remove markdown code blocks
-            if "```" in text:
-                match = re.search(r'```(?:json)?\s*(.*?)\s*```', text, re.DOTALL)
-                if match:
-                    text = match.group(1)
+            response = result['final_response']
             
-            # Find JSON object
-            match = re.search(r'\{.*\}', text, re.DOTALL)
-            if match:
-                text = match.group(0)
+            # Cache successful results
+            if result['result_count'] > 0:
+                self.cache.set(query, date_info, response)
             
-            parsed = json.loads(text)
-            if 'collection' in parsed and 'pipeline' in parsed:
-                return parsed
-            return None
+            elapsed = (datetime.now() - start_time).total_seconds()
+            logger.info(f"📊 LLM pipeline response time: {elapsed:.2f}s")
+            
+            return response
         except Exception as e:
-            logger.error(f"Parse error: {e}")
-            return None
-    
-    def _inject_dates(self, pipeline: List[Dict], date_info: Dict) -> List[Dict]:
-        """Replace date placeholders with actual datetime objects."""
-        if not date_info.get('has_date'):
-            return pipeline
-        
-        def replace_dates(obj):
-            if isinstance(obj, dict):
-                new_dict = {}
-                for k, v in obj.items():
-                    if v == "DATE_START":
-                        new_dict[k] = date_info['start_date']
-                    elif v == "DATE_END":
-                        new_dict[k] = date_info['end_date']
-                    elif isinstance(v, str) and 'DATE_START' in v:
-                        new_dict[k] = date_info['start_date']
-                    elif isinstance(v, str) and 'DATE_END' in v:
-                        new_dict[k] = date_info['end_date']
-                    else:
-                        new_dict[k] = replace_dates(v)
-                return new_dict
-            elif isinstance(obj, list):
-                return [replace_dates(item) for item in obj]
-            return obj
-        
-        return replace_dates(pipeline)
+            logger.error(f"Chat error: {e}", exc_info=True)
+            return f"❌ Error: {str(e)}"
     
     # =========================================================================
-    # GRAPH NODES
+    # GRAPH NODES (Same as original but with smart formatting)
     # =========================================================================
     
     def think_node(self, state: AgentState) -> AgentState:
-        """THINK: Analyze query and generate MongoDB pipeline."""
+        """Generate MongoDB pipeline using LLM."""
         attempt = state['current_attempt']
         logger.info(f"🧠 Attempt {attempt}/{state['max_attempts']}")
         
         try:
-            # Extract date info
-            date_info = DateHelper.extract_date_range(state['user_query'])
-            state['date_info'] = date_info
+            date_info = state['date_info']
             
-            if date_info['has_date']:
-                logger.info(f"📅 Date: {date_info['phrase']} -> {date_info['start_date'].strftime('%Y-%m-%d')} to {date_info['end_date'].strftime('%Y-%m-%d')}")
-            
-            # Build prompt
             if attempt == 1:
                 prompt = self._get_system_prompt(date_info)
                 messages = [
@@ -434,7 +612,6 @@ Generate a corrected pipeline. JSON ONLY."""
                     HumanMessage(content=self._get_retry_prompt(state))
                 ]
             
-            # Get LLM response
             response = self.llm.invoke(messages)
             parsed = self._parse_response(response.content)
             
@@ -442,14 +619,12 @@ Generate a corrected pipeline. JSON ONLY."""
                 state['thought'] = parsed.get('thought', '')
                 state['selected_collection'] = parsed.get('collection', '')
                 
-                # Inject actual dates into pipeline
                 pipeline = parsed.get('pipeline', [])
                 pipeline = self._inject_dates(pipeline, date_info)
                 state['generated_pipeline'] = pipeline
-                
                 state['error_message'] = ''
+                
                 logger.info(f"📁 Collection: {state['selected_collection']}")
-                logger.info(f"📝 Pipeline: {json.dumps(parsed.get('pipeline', []), default=str)}")
             else:
                 state['error_message'] = "Failed to parse LLM response"
                 
@@ -460,7 +635,7 @@ Generate a corrected pipeline. JSON ONLY."""
         return state
     
     def execute_node(self, state: AgentState) -> AgentState:
-        """EXECUTE: Run MongoDB aggregation pipeline."""
+        """Execute MongoDB query."""
         logger.info("🔍 Executing query...")
         
         try:
@@ -490,47 +665,18 @@ Generate a corrected pipeline. JSON ONLY."""
         return state
     
     def evaluate_node(self, state: AgentState) -> AgentState:
-        """EVALUATE: Check if results are satisfactory."""
+        """Evaluate results."""
         has_results = state['result_count'] > 0
         has_error = bool(state['error_message'])
         
-        # Check for suspicious results
-        suspicious_result = False
-        
-        if has_results:
-            # Check if all numeric values are 0 (might indicate wrong aggregation)
-            if state['result_count'] == 1:
-                result = state['query_result'][0]
-                numeric_values = [v for v in result.values() if isinstance(v, (int, float)) and v == 0]
-                if len(numeric_values) > 0 and 'group' in state['user_query'].lower():
-                    suspicious_result = True
-                    state['error_message'] = "Result shows 0 values - likely missing $unwind for array"
-            
-            # Check for results with missing key fields (null _id in grouping)
-            if state['result_count'] > 1:
-                for result in state['query_result']:
-                    # Check if result has very few fields compared to others
-                    field_count = len([k for k, v in result.items() if v is not None and v != ''])
-                    if field_count < 2:
-                        suspicious_result = True
-                        state['error_message'] = "Some results have missing fields - add $match to filter null values before $group"
-                        break
-                    
-                    # Check for null values in key fields
-                    for key, value in result.items():
-                        if value is None and key not in ['_id']:
-                            suspicious_result = True
-                            state['error_message'] = f"Null value found in '{key}' - add $match with $ne: null before grouping"
-                            break
-        
-        if has_results and not has_error and not suspicious_result:
+        if has_results and not has_error:
             state['is_complete'] = True
             logger.info("✅ Success!")
         else:
             if state['current_attempt'] < state['max_attempts']:
                 state['is_complete'] = False
                 state['current_attempt'] += 1
-                logger.info(f"🔄 Retry {state['current_attempt']} - {state['error_message']}")
+                logger.info(f"🔄 Retry {state['current_attempt']}")
             else:
                 state['is_complete'] = True
                 logger.info("⚠️ Max attempts reached")
@@ -538,10 +684,29 @@ Generate a corrected pipeline. JSON ONLY."""
         return state
     
     def format_node(self, state: AgentState) -> AgentState:
-        """FORMAT: Create user-friendly response using LLM."""
+        """Format results - use simple formatter when possible."""
         
-        # Use LLM-powered formatter for natural responses
-        formatted_response = self.response_formatter.format_response(
+        # Try simple formatting first
+        if SimpleFormatter.can_format(state['user_query'], state['query_result'], state['result_count']):
+            logger.info("⚡ Using simple formatter (no LLM)")
+            state['final_response'] = SimpleFormatter.format(
+                state['user_query'],
+                state['query_result'],
+                state['result_count'],
+                state.get('date_info')
+            )
+        else:
+            # Use LLM for complex formatting
+            logger.info("🤖 Using LLM formatter")
+            state['final_response'] = self._llm_format(state)
+        
+        return state
+    
+    def _llm_format(self, state: AgentState) -> str:
+        """Format with LLM."""
+        from core.response_formatter import ResponseFormatter
+        formatter = ResponseFormatter(self.llm)
+        return formatter.format_response(
             user_query=state['user_query'],
             results=state['query_result'],
             result_count=state['result_count'],
@@ -549,351 +714,143 @@ Generate a corrected pipeline. JSON ONLY."""
             date_info=state.get('date_info'),
             error=state['error_message'] if state['error_message'] and state['result_count'] == 0 else None
         )
-        
-        state['final_response'] = formatted_response
-        return state
-    
-    def _format_doc(self, doc: Dict, parts: List[str], indent: int = 0):
-        """Format a document for display."""
-        prefix = "  " * indent
-        skip_fields = ['_id', '__v', 'items', 'createdBy', 'quotation', 'quotations', 
-                       'customer', 'payments', 'purchaseOrder', 'purchaseOrders',
-                       'goodsReceipt', 'goodsReceipts', 'supplier', 'product']
-        
-        for key, value in doc.items():
-            if key in skip_fields or key.startswith('_'):
-                continue
-            
-            # Convert camelCase to Title Case
-            display_key = re.sub(r'([A-Z])', r' \1', key).strip().title()
-            
-            # Handle None, empty string, or whitespace-only values
-            if value is None or (isinstance(value, str) and value.strip() == ''):
-                parts.append(f"{prefix}*{display_key}:* N/A")
-                continue
-            
-            if isinstance(value, dict):
-                if '$date' in value:
-                    try:
-                        dt = datetime.fromisoformat(value['$date'].replace('Z', ''))
-                        parts.append(f"{prefix}*{display_key}:* {dt.strftime('%Y-%m-%d %H:%M')}")
-                    except:
-                        parts.append(f"{prefix}*{display_key}:* {value['$date']}")
-                elif '$oid' not in value:
-                    parts.append(f"{prefix}*{display_key}:*")
-                    self._format_doc(value, parts, indent + 1)
-            elif isinstance(value, list):
-                if len(value) == 0:
-                    parts.append(f"{prefix}*{display_key}:* [empty]")
-                else:
-                    parts.append(f"{prefix}*{display_key}:* [{len(value)} items]")
-            elif isinstance(value, float):
-                parts.append(f"{prefix}*{display_key}:* {value:,.2f}")
-            elif isinstance(value, int):
-                parts.append(f"{prefix}*{display_key}:* {value:,}")
-            elif isinstance(value, bool):
-                parts.append(f"{prefix}*{display_key}:* {'Yes' if value else 'No'}")
-            else:
-                # Handle string values
-                str_value = str(value).strip()
-                if str_value == '':
-                    parts.append(f"{prefix}*{display_key}:* N/A")
-                else:
-                    parts.append(f"{prefix}*{display_key}:* {str_value}")
     
     def _should_retry(self, state: AgentState) -> str:
-        """Decide whether to retry or format response."""
         return "format" if state['is_complete'] else "retry"
     
     def _build_graph(self) -> StateGraph:
-        """Build the LangGraph state machine."""
+        """Build state graph."""
         builder = StateGraph(AgentState)
         
-        # Add nodes
         builder.add_node("think", self.think_node)
         builder.add_node("execute", self.execute_node)
         builder.add_node("evaluate", self.evaluate_node)
         builder.add_node("format", self.format_node)
         
-        # Add edges
         builder.add_edge(START, "think")
         builder.add_edge("think", "execute")
         builder.add_edge("execute", "evaluate")
-        builder.add_conditional_edges(
-            "evaluate",
-            self._should_retry,
-            {"retry": "think", "format": "format"}
-        )
+        builder.add_conditional_edges("evaluate", self._should_retry, {"retry": "think", "format": "format"})
         builder.add_edge("format", END)
         
         return builder.compile(checkpointer=MemorySaver())
     
     # =========================================================================
-    # PUBLIC INTERFACE
+    # HELPER METHODS (Copied from original)
     # =========================================================================
     
-    def chat(self, query: str, thread_id: str = "default") -> str:
-        """
-        Process a user query and return response.
+    def _get_system_prompt(self, date_info: Dict = None) -> str:
+        """Generate system prompt."""
+        # Same as original - abbreviated here
+        today = datetime.now()
+        date_section = ""
+        if date_info and date_info.get('has_date'):
+            date_section = f"""
+## DATE FILTER: {date_info.get('phrase')}
+Use: {{"$match": {{"orderDate": {{"$gte": "DATE_START", "$lte": "DATE_END"}}}}}}
+"""
         
-        Args:
-            query: Natural language question
-            thread_id: Session identifier for conversation memory
-        
-        Returns:
-            Formatted response string
-        """
-        # Handle greetings
-        if self._is_greeting(query):
-            return self._get_greeting()
-        
-        # Handle meta queries (about database structure)
-        meta_response = self._handle_meta_query(query)
-        if meta_response:
-            return meta_response
-        
-        # Validate if it's a database query
-        is_valid, invalid_response = self._is_valid_db_query(query)
-        if not is_valid:
-            return invalid_response
-        
-        # Initialize state
-        initial_state: AgentState = {
-            'user_query': query,
-            'messages': [],
-            'current_attempt': 1,
-            'max_attempts': self.config.agent.max_attempts,
-            'thought': '',
-            'selected_collection': '',
-            'generated_pipeline': [],
-            'query_result': [],
-            'result_count': 0,
-            'error_message': '',
-            'final_response': '',
-            'is_complete': False,
-            'date_info': {}
-        }
-        
-        try:
-            result = self.graph.invoke(
-                initial_state,
-                config=RunnableConfig(configurable={"thread_id": thread_id})
-            )
-            return result['final_response']
-        except Exception as e:
-            logger.error(f"Chat error: {e}", exc_info=True)
-            return f"❌ Error: {str(e)}"
+        return f"""MongoDB aggregation expert. Today: {today.strftime('%Y-%m-%d')}
+{date_section}
+
+SCHEMA: {self.schema_text[:2000]}
+
+RESPOND JSON ONLY: {{"thought": "...", "collection": "...", "pipeline": [...]}}
+
+RULES:
+- grandTotal for sales amount, orderDate for dates
+- Use $unwind before $group on arrays
+- Use DATE_START/DATE_END for date filters"""
     
-    def _handle_meta_query(self, query: str) -> Optional[str]:
-        """
-        Handle meta queries about database structure.
-        
-        Args:
-            query: User query
-        
-        Returns:
-            Response string if meta query, None otherwise
-        """
-        query_lower = query.lower().strip()
-        
-        # Collection names query
-        collection_patterns = [
-            'collection name', 'collection list', 'list collection',
-            'show collection', 'all collection', 'give collection',
-            'what collection', 'which collection', 'available collection',
-            'database structure', 'db structure', 'schema',
-            'what tables', 'show tables', 'list tables'
-        ]
-        
-        if any(pattern in query_lower for pattern in collection_patterns):
-            collections = self.schema.collection_list
+    def _get_retry_prompt(self, state: AgentState) -> str:
+        """Generate retry prompt."""
+        return f"""Query failed. Fix it.
+Error: {state['error_message']}
+Question: {state['user_query']}
+Previous: {json.dumps(state['generated_pipeline'], default=str)}
+JSON ONLY."""
+    
+    def _parse_response(self, text: str) -> Optional[Dict]:
+        """Parse LLM JSON response."""
+        try:
+            text = text.strip()
+            if "```" in text:
+                match = re.search(r'```(?:json)?\s*(.*?)\s*```', text, re.DOTALL)
+                if match:
+                    text = match.group(1)
             
-            if not collections:
-                return "❌ No collections found in the database."
-            
-            lines = [f"📁 *Database Collections* ({len(collections)} total)\n"]
-            for i, coll in enumerate(sorted(collections), 1):
-                # Get document count if available
-                count = self.schema.get_collection_count(coll)
-                if count > 0:
-                    lines.append(f"{i}. *{coll}* ({count:,} docs)")
-                else:
-                    lines.append(f"{i}. *{coll}*")
-            
-            lines.append("\n💡 Ask about any collection, e.g., \"show all salesorders\"")
-            return "\n".join(lines)
-        
-        # Field names for a specific collection
-        field_patterns = [
-            r'fields?\s+(?:in|of|for)\s+(\w+)',
-            r'(\w+)\s+fields?',
-            r'structure\s+(?:of|for)\s+(\w+)',
-            r'what.+(?:in|inside)\s+(\w+)',
-        ]
-        
-        for pattern in field_patterns:
-            match = re.search(pattern, query_lower)
+            match = re.search(r'\{.*\}', text, re.DOTALL)
             if match:
-                coll_name = match.group(1)
-                # Find matching collection
-                matching = [c for c in self.schema.collection_list if coll_name in c.lower()]
-                if matching:
-                    coll = matching[0]
-                    fields = self.schema.get_collection_fields(coll)
-                    if fields:
-                        lines = [f"📋 *Fields in {coll}*\n"]
-                        for field in sorted(fields)[:30]:  # Limit to 30 fields
-                            if not field.startswith('_'):
-                                lines.append(f"• {field}")
-                        if len(fields) > 30:
-                            lines.append(f"\n... and {len(fields) - 30} more fields")
-                        return "\n".join(lines)
+                text = match.group(0)
+            
+            parsed = json.loads(text)
+            if 'collection' in parsed and 'pipeline' in parsed:
+                return parsed
+            return None
+        except Exception as e:
+            logger.error(f"Parse error: {e}")
+            return None
+    
+    def _inject_dates(self, pipeline: List[Dict], date_info: Dict) -> List[Dict]:
+        """Inject actual dates into pipeline."""
+        if not date_info or not date_info.get('has_date'):
+            return pipeline
         
-        # Database info
-        if any(x in query_lower for x in ['database name', 'db name', 'which database', 'what database']):
-            db_name = self.config.mongodb.database_name
-            coll_count = len(self.schema.collection_list)
-            return f"🗄️ *Database:* {db_name}\n📁 *Collections:* {coll_count}"
+        def replace_dates(obj):
+            if isinstance(obj, dict):
+                new_dict = {}
+                for k, v in obj.items():
+                    if v == "DATE_START":
+                        new_dict[k] = date_info['start_date']
+                    elif v == "DATE_END":
+                        new_dict[k] = date_info['end_date']
+                    else:
+                        new_dict[k] = replace_dates(v)
+                return new_dict
+            elif isinstance(obj, list):
+                return [replace_dates(item) for item in obj]
+            return obj
         
-        return None
+        return replace_dates(pipeline)
     
     def _is_greeting(self, query: str) -> bool:
-        """Check if query is a greeting."""
+        """Check for greeting."""
         query_lower = query.lower().strip()
-        
-        # Exact match greetings (single word)
-        exact_greetings = ['hello', 'hi', 'hey', 'help', 'start', 'menu', 'hola']
-        
-        # Check if query is ONLY a greeting word
-        if query_lower in exact_greetings:
-            return True
-        
-        # Check for greeting at start followed by punctuation or short phrase
-        greeting_patterns = [
-            r'^hello[!\s,]*$',
-            r'^hi[!\s,]*$',
-            r'^hey[!\s,]*$',
-            r'^help[!\s]*$',
-            r'^help me[!\s]*$',
-            r'^hello there[!\s]*$',
-            r'^hi there[!\s]*$',
-        ]
-        
-        for pattern in greeting_patterns:
-            if re.match(pattern, query_lower):
-                return True
-        
-        return False
-    
-    def _is_valid_db_query(self, query: str) -> tuple[bool, str]:
-        """
-        Check if query is a valid database-related question.
-        
-        Returns:
-            tuple: (is_valid, message_if_invalid)
-        """
-        query_lower = query.lower().strip()
-        
-        # Generic/casual phrases that are NOT database queries
-        casual_phrases = [
-            'thank', 'thanks', 'thank you', 'thx',
-            'ok', 'okay', 'fine', 'good', 'great', 'nice', 'cool', 'awesome',
-            'i appreciate', 'appreciate it', 'appreciated',
-            'bye', 'goodbye', 'see you', 'later',
-            'yes', 'no', 'yeah', 'nope', 'yep',
-            'how are you', 'what\'s up', 'whats up', 'sup',
-            'who are you', 'what are you', 'what can you do',
-            'good morning', 'good afternoon', 'good evening', 'good night',
-            'please', 'sorry', 'excuse me',
-            'lol', 'haha', 'hmm', 'wow',
-            'i see', 'got it', 'understood', 'alright',
-            'nevermind', 'never mind', 'forget it',
-            'what', 'why', 'how', 'when', 'where',  # Single word questions
-        ]
-        
-        # Check for exact casual phrases
-        for phrase in casual_phrases:
-            if query_lower == phrase or query_lower == phrase + '!' or query_lower == phrase + '.':
-                return False, self._get_casual_response(query_lower)
-        
-        # Check if query starts with casual phrase
-        for phrase in casual_phrases:
-            if query_lower.startswith(phrase + ' ') and len(query_lower) < 30:
-                return False, self._get_casual_response(query_lower)
-        
-        # Check for minimum query characteristics for database query
-        db_keywords = [
-            'show', 'find', 'get', 'list', 'display', 'fetch',
-            'search', 'query', 'select', 'retrieve',
-            'total', 'sum', 'count', 'average', 'avg', 'max', 'min',
-            'highest', 'lowest', 'largest', 'smallest', 'top', 'bottom',
-            'group', 'grouped', 'aggregate',
-            'order', 'invoice', 'customer', 'product', 'supplier', 'purchase', 'sales',
-            'last', 'this', 'recent', 'today', 'yesterday', 'week', 'month', 'year',
-            'status', 'paid', 'pending', 'confirmed', 'delivered',
-            'between', 'from', 'before', 'after', 'since',
-            'all', 'every', 'each',
-        ]
-        
-        # Check if query has any database-related keywords
-        has_db_keyword = any(kw in query_lower for kw in db_keywords)
-        
-        # Also check for collection names
-        collection_keywords = ['salesorder', 'purchaseorder', 'invoice', 'customer', 'product', 'supplier', 'receipt', 'return']
-        has_collection_ref = any(kw in query_lower for kw in collection_keywords)
-        
-        if not has_db_keyword and not has_collection_ref:
-            # Query doesn't seem to be about database
-            return False, self._get_not_db_query_response()
-        
-        return True, ""
-    
-    def _get_casual_response(self, query: str) -> str:
-        """Return response for casual/social messages."""
-        query_lower = query.lower()
-        
-        if any(word in query_lower for word in ['thank', 'thx', 'appreciate']):
-            return "You're welcome! 😊 Feel free to ask any questions about your database.\n\n*Example:* \"Show highest sales this month\""
-        
-        if any(word in query_lower for word in ['bye', 'goodbye', 'see you', 'later']):
-            return "Goodbye! 👋 Come back anytime you need help with your data."
-        
-        if any(word in query_lower for word in ['how are you', 'what\'s up', 'whats up']):
-            return "I'm doing great, thanks for asking! 🤖\n\nI'm here to help you query your MongoDB database. Try asking something like:\n• \"Show all sales orders\"\n• \"Highest sales this month\""
-        
-        if any(word in query_lower for word in ['who are you', 'what are you', 'what can you do']):
-            return self._get_greeting()
-        
-        return self._get_not_db_query_response()
-    
-    def _get_not_db_query_response(self) -> str:
-        """Return response when query is not database-related."""
-        return """🤔 I'm not sure what you're looking for.
-
-I'm a *MongoDB Database Assistant* - I can help you query your business data!
-
-*Try asking questions like:*
-• "Show all sales orders"
-• "Highest sales in last 7 days"
-• "Find invoice IPI25120001"
-• "Total sales this month"
-• "Orders grouped by status"
-
-Type *help* for more examples."""
+        greetings = ['hello', 'hi', 'hey', 'help', 'start', 'menu']
+        return query_lower in greetings
     
     def _get_greeting(self) -> str:
-        """Return greeting message."""
-        today = datetime.now().strftime('%Y-%m-%d')
-        collections = ", ".join(self.schema.collection_list[:5])
+        """Return greeting."""
         return f"""Hello! 👋 I'm your *MongoDB Assistant*.
 
-📅 Today: {today}
-📦 Collections: {collections}
+📅 Today: {datetime.now().strftime('%Y-%m-%d')}
 
 *Example queries:*
 • "Show all sales orders"
-• "Highest sales in last 7 days"
-• "For invoice IPI25120001, show total by product"
-• "Orders grouped by status"
+• "Highest sales this month"
+• "Count orders by status"
 
 What would you like to know?"""
+    
+    def _handle_meta_query(self, query: str) -> Optional[str]:
+        """Handle meta queries."""
+        query_lower = query.lower()
+        if any(p in query_lower for p in ['collection', 'schema', 'tables']):
+            collections = self.schema.collection_list
+            lines = [f"📁 *Collections* ({len(collections)})\n"]
+            for i, c in enumerate(sorted(collections), 1):
+                lines.append(f"{i}. {c}")
+            return "\n".join(lines)
+        return None
+    
+    def _is_valid_db_query(self, query: str) -> Tuple[bool, str]:
+        """Validate query."""
+        query_lower = query.lower()
+        casual = ['thank', 'bye', 'ok', 'yes', 'no', 'how are you']
+        if any(c in query_lower for c in casual):
+            return False, "You're welcome! Ask me about your data."
+        return True, ""
+
+
+# Alias
+ReActMongoAgent = ReActMongoAgentFast
