@@ -1,11 +1,12 @@
-# 🤖 MongoDB ReAct Chatbot
+# 🤖 WhatsApp MongoDB ReAct Chatbot
 
-A self-correcting, natural language to MongoDB query chatbot with WhatsApp integration. Built with LangGraph, Azure OpenAI, and MongoDB.
+A self-correcting, natural language to MongoDB query chatbot with WhatsApp integration, whitelist authentication, and optimized performance. Built with LangGraph, Azure OpenAI, and MongoDB.
 
 ![Python](https://img.shields.io/badge/Python-3.9+-blue.svg)
 ![MongoDB](https://img.shields.io/badge/MongoDB-Atlas-green.svg)
 ![LangGraph](https://img.shields.io/badge/LangGraph-ReAct-purple.svg)
 ![WhatsApp](https://img.shields.io/badge/WhatsApp-Business%20API-25D366.svg)
+![Azure OpenAI](https://img.shields.io/badge/Azure-OpenAI-0078D4.svg)
 
 ## ✨ Features
 
@@ -13,15 +14,32 @@ A self-correcting, natural language to MongoDB query chatbot with WhatsApp integ
 - **🧠 Schema Auto-Discovery**: Learns your database structure automatically
 - **🔗 Cross-Collection Lookups**: Handles `$lookup` for related data across collections
 - **📱 WhatsApp Integration**: Connect via WhatsApp Business API
-- **💾 Persistent Memory**: Conversation history saved to MongoDB
-- **🎯 Intent Detection**: Understands "full details", "grouped by", etc.
+- **🔒 Whitelist Authentication**: Only authorized phone numbers can access
+- **⚡ Optimized Performance**: Query caching, pre-built pipelines, smart formatting
+- **📅 Natural Date Parsing**: "last 7 days", "this month", "last Monday"
+- **🎯 Smart Response Formatting**: LLM-powered natural language responses
 
 ## 🏗️ Architecture
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
-│                        USER QUERY                                │
-│                "Show product details for invoice IPI25120001"    │
+│                     USER (WhatsApp)                              │
+└─────────────────────────────────┬───────────────────────────────┘
+                                  │
+                                  ▼
+┌─────────────────────────────────────────────────────────────────┐
+│                   WHITELIST AUTH CHECK                           │
+│              Is phone number authorized? ───────► 🚫 Access Denied│
+└─────────────────────────────────┬───────────────────────────────┘
+                                  │ ✅ Authorized
+                                  ▼
+┌─────────────────────────────────────────────────────────────────┐
+│                     QUERY OPTIMIZATION                           │
+│  ┌──────────┐    ┌──────────────┐    ┌─────────────────┐        │
+│  │  Cache   │───►│  Pre-built   │───►│  LLM Pipeline   │        │
+│  │  Check   │    │  Pipelines   │    │  Generation     │        │
+│  └──────────┘    └──────────────┘    └─────────────────┘        │
+│     ⚡ 5ms          ⚡ 300ms              🤖 2-3 sec              │
 └─────────────────────────────────┬───────────────────────────────┘
                                   │
                                   ▼
@@ -38,12 +56,20 @@ A self-correcting, natural language to MongoDB query chatbot with WhatsApp integ
 │       └─────────│  RETRY   │◀─────────┘ Failed?                  │
 │                 │ (up to 5x)│                                    │
 │                 └──────────┘                                     │
-└─────────────────────────────────────────────────────────────────┘
+└─────────────────────────────────┬───────────────────────────────┘
                                   │
                                   ▼
 ┌─────────────────────────────────────────────────────────────────┐
-│                     FORMATTED RESPONSE                           │
-│  "Found 5 results: Product: Gear Puller, Price: $18.50..."      │
+│                   LLM RESPONSE FORMATTER                         │
+│          Raw Results → Natural Language Response                 │
+└─────────────────────────────────┬───────────────────────────────┘
+                                  │
+                                  ▼
+┌─────────────────────────────────────────────────────────────────┐
+│                     USER (WhatsApp)                              │
+│   📋 *Sales Orders* (34 total)                                   │
+│   1. SO25110001 - A.F HUSSAIN - AED 150.00                      │
+│   2. SO25110002 - GRANDWELD - AED 250.00                        │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -51,13 +77,48 @@ A self-correcting, natural language to MongoDB query chatbot with WhatsApp integ
 
 ```
 whatsapp_mongo_bot/
-├── chat_4.py           # Main ReAct chatbot agent
-├── memory_saver.py     # MongoDB persistent memory
-├── app.py              # Flask server + WhatsApp webhook
-├── .env                # Environment variables
-├── requirements.txt    # Python dependencies
-└── README.md           # This file
+├── app.py                      # Main Flask application entry point
+├── config.py                   # Configuration management
+├── routes.py                   # Flask routes with whitelist auth
+├── chat_engine.py              # Backward compatible wrapper
+├── requirements.txt            # Python dependencies
+├── .env                        # Environment variables
+├── README.md                   # This file
+│
+├── core/                       # Core chatbot logic
+│   ├── __init__.py
+│   ├── react_agent.py          # Main ReAct agent (LangGraph)
+│   ├── react_agent_fast.py     # Optimized version with caching
+│   ├── schema_discovery.py     # Auto-discover DB schema
+│   ├── mongo_encoder.py        # JSON encoding for MongoDB types
+│   └── response_formatter.py   # LLM-powered response formatting
+│
+├── services/                   # External service integrations
+│   ├── __init__.py
+│   ├── whatsapp_service.py     # WhatsApp Cloud API
+│   ├── session_manager.py      # User session management
+│   └── chatbot_service.py      # Chatbot singleton
+│
+├── auth/                       # Authentication
+│   ├── __init__.py
+│   └── whitelist.py            # Phone number whitelist
+│
+└── utils/                      # Utility modules
+    ├── __init__.py
+    ├── logger.py               # Logging configuration
+    ├── date_helper.py          # Natural date parsing
+    └── message_formatter.py    # WhatsApp message formatting
 ```
+
+## ⏱️ Performance Metrics
+
+| Scenario | Response Time | Description |
+|----------|---------------|-------------|
+| Cache hit | **< 50ms** | Repeated queries |
+| Pre-built pipeline | **0.2 - 0.5 sec** | Common query patterns |
+| Simple format | **1.5 - 2.5 sec** | Skip LLM formatting |
+| Full LLM flow | **3 - 4 sec** | Complex queries |
+| With retry | **4 - 7 sec** | Self-correction needed |
 
 ## 🚀 Quick Start
 
@@ -89,81 +150,177 @@ langgraph>=0.0.20
 ### 3. Create `.env` File
 
 ```env
-# MongoDB
-MONGODB_URI=mongodb+srv://user:password@cluster.mongodb.net/database
-DATABASE_NAME=your_database_name
+# =============================================================================
+# MongoDB (Required)
+# =============================================================================
+MONGODB_URI=mongodb+srv://username:password@cluster.mongodb.net/
+DATABASE_NAME=your_database
 
-# Azure OpenAI
+# =============================================================================
+# Azure OpenAI (Required)
+# =============================================================================
 AZURE_OPENAI_API_KEY=your_api_key
 AZURE_OPENAI_ENDPOINT=https://your-resource.openai.azure.com/
 AZURE_OPENAI_DEPLOYMENT=gpt-4o
 AZURE_OPENAI_API_VERSION=2024-12-01-preview
 
-# WhatsApp (optional)
+# =============================================================================
+# WhatsApp (Optional - for WhatsApp integration)
+# =============================================================================
 WHATSAPP_TOKEN=your_whatsapp_token
 WHATSAPP_PHONE_NUMBER_ID=your_phone_number_id
 VERIFY_TOKEN=your_custom_verify_token
 
-# Memory Settings
-USE_PERSISTENT_MEMORY=true
-MEMORY_COLLECTION=chatbot_memory
-CONVERSATION_COLLECTION=conversation_history
+# =============================================================================
+# Whitelist Authentication
+# =============================================================================
+# Enable/disable whitelist (true/false)
+WHITELIST_ENABLED=true
 
-# ReAct Settings
+# Whitelisted phone numbers (comma-separated)
+# Include country code, no + or spaces
+WHATSAPP_WHITELIST=919876543210,918765432109,917654321098
+
+# =============================================================================
+# Agent Settings
+# =============================================================================
 MAX_ATTEMPTS=5
 SAMPLE_DOCS_COUNT=3
 
-# Server
+# =============================================================================
+# Server Settings
+# =============================================================================
 PORT=5000
-FLASK_SECRET_KEY=your-secret-key
+HOST=0.0.0.0
+DEBUG=false
+FLASK_SECRET_KEY=your-secret-key-change-this
 ```
 
 ### 4. Run the Chatbot
 
-**CLI Mode (for testing):**
-```bash
-python chat_4.py
-```
-
-**Server Mode (with WhatsApp):**
 ```bash
 python app.py
 ```
 
-## 💬 Usage Examples
+Output:
+```
+============================================================
+🤖 WHATSAPP MONGODB REACT CHATBOT
+   Natural language to MongoDB queries
+============================================================
+📦 Initializing chatbot...
+✅ MongoDB connected
+✅ Schema discovered: 5 collections
+✅ LLM initialized
+✅ Response formatter initialized
+✅ Whitelist auth: 3 numbers, enabled=True
+✅ Routes registered
+🚀 Server running on http://0.0.0.0:5000
+============================================================
+```
+
+## 💬 Query Examples
 
 ### Basic Queries
-
 ```
-You: Show all customers
-You: Find delivery DEL25110001
-You: List orders with status pending
-You: Count invoices by customer
-```
-
-### Full Details Queries
-
-```
-You: Show full details of invoice IPI25120001
-You: Give me complete information about order SO25110001
-You: Show everything about customer CUST001
+Show all sales orders
+Show all customers
+Find order SO25110012
+Show orders with status delivered
+List all collection names
 ```
 
-### Cross-Collection Queries
-
+### Date-Based Queries
 ```
-You: Show product details for items in invoice IPI25120001
-You: Get customer information for delivery DEL25110001
-You: Show supplier details for purchase order PO25120001
+Show orders from last 7 days
+Sales orders this month
+Orders from last Monday to today
+Show invoices from November
+Yesterday's orders
 ```
 
 ### Aggregation Queries
-
 ```
-You: Show total sales grouped by category
-You: Count orders by status
-You: Top 5 customers by purchase value
-You: Average order value per month
+Highest sales order this month
+Total sales this month
+Average order value in last 30 days
+Count of orders by status
+Top 5 customers by total sales
+```
+
+### Complex Multi-Condition Queries
+```
+Show pending orders with grand total above 100
+Find all orders for customer AARAF
+Show orders grouped by customer name with total amount
+Show all orders except delivered ones
+For invoice IPI25120001, show total by product
+```
+
+### Meta Queries
+```
+Give all collection names
+Show database schema
+Fields in salesorders
+What database is this
+```
+
+## 🔒 Whitelist Authentication
+
+### Configuration
+
+In `.env`:
+```env
+WHITELIST_ENABLED=true
+WHATSAPP_WHITELIST=919876543210,918765432109
+```
+
+### Admin API Endpoints
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/admin/whitelist` | GET | View whitelist status |
+| `/admin/whitelist/add` | POST | Add phone number(s) |
+| `/admin/whitelist/remove` | POST | Remove phone number |
+| `/admin/whitelist/toggle` | POST | Enable/disable whitelist |
+| `/admin/unauthorized-attempts` | GET | View blocked attempts |
+
+### Admin API Examples
+
+```bash
+# View whitelist
+curl http://localhost:5000/admin/whitelist
+
+# Add single number
+curl -X POST http://localhost:5000/admin/whitelist/add \
+  -H "Content-Type: application/json" \
+  -d '{"number": "919876543210"}'
+
+# Add multiple numbers
+curl -X POST http://localhost:5000/admin/whitelist/add \
+  -H "Content-Type: application/json" \
+  -d '{"numbers": ["919876543210", "918765432109"]}'
+
+# Remove number
+curl -X POST http://localhost:5000/admin/whitelist/remove \
+  -H "Content-Type: application/json" \
+  -d '{"number": "919876543210"}'
+
+# Disable whitelist (allow all)
+curl -X POST http://localhost:5000/admin/whitelist/toggle \
+  -H "Content-Type: application/json" \
+  -d '{"enabled": false}'
+```
+
+### Unauthorized User Response
+```
+🚫 *Access Denied*
+
+Sorry, you are not authorized to use this service.
+
+Please contact the administrator to request access.
+
+Your phone number has been logged.
 ```
 
 ## 🔌 API Endpoints
@@ -172,11 +329,11 @@ You: Average order value per month
 |----------|--------|-------------|
 | `/webhook` | GET | WhatsApp webhook verification |
 | `/webhook` | POST | Receive WhatsApp messages |
-| `/chat` | POST | Direct chat API (no WhatsApp) |
-| `/health` | GET | Health check |
-| `/stats` | GET | Session statistics |
+| `/chat` | POST | Direct chat API (testing) |
 | `/schema` | GET | View database schema |
-| `/clear_session/<phone>` | POST | Clear user session |
+| `/sessions` | GET | View active sessions |
+| `/health` | GET | Full health check |
+| `/ready` | GET | Readiness probe |
 
 ### Test Chat API
 
@@ -192,92 +349,59 @@ curl -X POST http://localhost:5000/chat \
 {
   "status": "success",
   "query": "show all customers",
-  "response": "*Your Question:* show all customers\n*Found 10 result(s)..."
+  "response": "📋 *Customers* (14 total)\n\n1. AARAF TRADING\n2. ACC GULF LLC..."
 }
 ```
 
-## 💾 Memory System
+## 📅 Natural Date Parsing
 
-The chatbot uses MongoDB for persistent storage of conversation history and agent state.
+The chatbot understands various date expressions:
 
-### Collections Created Automatically
+| Expression | Parsed As |
+|------------|-----------|
+| `last 7 days` | 7 days ago → today |
+| `last week` | 7 days ago → today |
+| `this week` | Monday → today |
+| `this month` | 1st of month → today |
+| `last Monday` | Previous Monday → today |
+| `since Tuesday` | Tuesday → today |
+| `yesterday` | Yesterday only |
+| `today` | Today only |
+| `from Monday to Friday` | Monday → Friday |
+| `last 30 days` | 30 days ago → today |
+| `November` | Nov 1 → Nov 30 |
 
-| Collection | Purpose |
-|------------|---------|
-| `chatbot_memory` | LangGraph state checkpoints |
-| `conversation_history` | Full chat messages with metadata |
+## ⚡ Performance Optimization
 
-### Conversation History Schema
+### Query Caching
+- Results cached for 5 minutes
+- Cache key based on query + date range
+- Automatic cache eviction (max 100 entries)
 
-```javascript
-{
-  "_id": ObjectId("..."),
-  "thread_id": "whatsapp_919876543210_abc123",
-  "user_id": "919876543210",
-  "role": "user",  // or "assistant"
-  "content": "Show all invoices",
-  "metadata": {
-    "collection": "salesinvoices",
-    "result_count": 10,
-    "attempts": 1
-  },
-  "created_at": ISODate("2024-01-15T10:30:00Z")
-}
-```
+### Pre-built Pipelines
+These queries skip LLM entirely (~300ms response):
 
-### Memory Architecture
+| Query Pattern | Example |
+|---------------|---------|
+| Show all orders | "show all sales orders" |
+| List customers | "show all customers" |
+| Count by status | "count orders by status" |
+| Highest/Top | "highest sales order" |
+| Total/Sum | "total sales this month" |
+| Find by ID | "find order SO25110012" |
+| Filter by status | "orders with status delivered" |
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                    MONGODB PERSISTENT MEMORY                 │
-├─────────────────────────────────────────────────────────────┤
-│                                                              │
-│  ┌─────────────────┐     ┌─────────────────────────────┐    │
-│  │  MongoDBSaver   │────►│ chatbot_memory collection   │    │
-│  │  (LangGraph)    │     │ - thread_id                 │    │
-│  └─────────────────┘     │ - checkpoint data           │    │
-│                          │ - created_at                │    │
-│                          └─────────────────────────────┘    │
-│                                                              │
-│  ┌─────────────────┐     ┌─────────────────────────────┐    │
-│  │ConversationMemory────►│ conversation_history        │    │
-│  │  (Chat History) │     │ - thread_id, user_id        │    │
-│  └─────────────────┘     │ - role, content             │    │
-│                          │ - metadata, created_at      │    │
-│                          └─────────────────────────────┘    │
-│                                                              │
-│  ✅ Survives server restarts                                 │
-│  ✅ Queryable conversation history                           │
-│  ✅ User pattern analysis                                    │
-└─────────────────────────────────────────────────────────────┘
-```
+### Smart Formatting
+- Simple results → No LLM formatting (saves 1-2 sec)
+- Complex results → LLM formatting for natural response
 
-### Memory Methods
+### To Enable Optimized Version
 
+Update `chat_engine.py`:
 ```python
-# Get conversation history
-history = chatbot.get_conversation_history(thread_id="user_123", limit=20)
-
-# Clear conversation
-chatbot.clear_conversation(thread_id="user_123")
-
-# Chat with user tracking
-response = chatbot.chat(
-    query="Show all invoices",
-    thread_id="whatsapp_919876543210",
-    user_id="919876543210"
-)
+# Use optimized version
+from core.react_agent_fast import ReActMongoAgent
 ```
-
-## 🔧 Configuration Options
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `MAX_ATTEMPTS` | 5 | Max query retry attempts |
-| `SAMPLE_DOCS_COUNT` | 3 | Docs to sample for schema discovery |
-| `USE_PERSISTENT_MEMORY` | true | Enable MongoDB memory |
-| `MEMORY_COLLECTION` | chatbot_memory | LangGraph checkpoints collection |
-| `CONVERSATION_COLLECTION` | conversation_history | Chat history collection |
 
 ## 📱 WhatsApp Setup
 
@@ -296,31 +420,66 @@ response = chatbot.chat(
 - Add to `.env` file
 
 ### 4. Deploy
+
 ```bash
 # Using ngrok for local testing
 ngrok http 5000
 
-# Or deploy to cloud (Heroku, Railway, etc.)
+# Or deploy to cloud (Heroku, Railway, Render, etc.)
 ```
 
 ## 🧪 Testing
 
-### Test Schema Discovery
+### Test Queries (20 Examples)
+
 ```bash
-python chat_4.py
-> schema
+# Basic
+Show all sales orders
+Show all customers
+Find order SO25110012
+Show orders with status delivered
+List all collection names
+
+# Date-based
+Show orders from last 7 days
+Sales orders this month
+Orders from last Monday to today
+Show invoices from November
+Yesterday's orders
+
+# Aggregation
+Highest sales order this month
+Total sales this month
+Average order value in last 30 days
+Count of orders by status
+Top 5 customers by total sales
+
+# Complex
+Show pending orders with grand total above 100
+Find all orders for customer AARAF
+Show orders grouped by customer name with total amount
+Show all orders except delivered ones
+For invoice IPI25120001, show total by product
 ```
 
-### Test Specific Query
+### Edge Case Testing
+
 ```bash
-python chat_4.py
-> Show customer name for delivery DEL25110001
+Show me everything                    # Vague query
+find CUSTOMER aaraf TRADING          # Mixed case
+Show orders for next month           # Future date
+What is the average order value      # Calculation
+Show all orders except delivered     # Exclusion
 ```
 
-### Test via API
+### API Testing
+
 ```bash
 # Health check
 curl http://localhost:5000/health
+
+# Schema
+curl http://localhost:5000/schema
 
 # Chat
 curl -X POST http://localhost:5000/chat \
@@ -332,83 +491,85 @@ curl -X POST http://localhost:5000/chat \
 
 ### "No results found"
 - Check if the document ID exists in your database
-- Run `schema` command to see actual field names
-- Document IDs are usually in `invoiceNumber`, `orderNumber`, `deliveryNumber` (NOT `name`)
+- Verify field names match your schema
+- Try broader search terms
 
-### "Collection not found"
-- Collection names are case-sensitive
-- Run `schema` to see available collections
+### "Access Denied"
+- Add your phone number to whitelist
+- Check `WHITELIST_ENABLED` setting
+- Verify phone number format (country code, no spaces)
 
-### "LLM parse error"
+### LLM errors
 - Verify Azure OpenAI credentials
 - Check deployment name matches your Azure setup
 - Ensure API version is compatible
 
-### Memory not persisting
-- Set `USE_PERSISTENT_MEMORY=true` in `.env`
-- Verify MongoDB connection string
-- Ensure `memory_saver.py` is in the same directory as `chat_4.py`
-
 ### WhatsApp not receiving messages
-- Verify webhook URL is accessible publicly
-- Check `VERIFY_TOKEN` matches in Meta dashboard and `.env`
-- Ensure `WHATSAPP_TOKEN` is valid and not expired
+- Verify webhook URL is publicly accessible
+- Check `VERIFY_TOKEN` matches
+- Ensure `WHATSAPP_TOKEN` is valid
 
-## 📊 How the ReAct Loop Works
+### Slow responses
+- Enable query caching
+- Use optimized `react_agent_fast.py`
+- Add MongoDB indexes on frequently queried fields
 
+## 📊 MongoDB Shell Queries (Reference)
+
+```javascript
+// Find all orders
+db.salesorders.find().pretty()
+
+// Find by status
+db.salesorders.find({status: "delivered"}).pretty()
+
+// Count by status
+db.salesorders.aggregate([
+  {$group: {_id: "$status", count: {$sum: 1}}}
+])
+
+// Highest order
+db.salesorders.find().sort({grandTotal: -1}).limit(1)
+
+// Date range query
+db.salesorders.find({
+  orderDate: {
+    $gte: ISODate("2025-12-01T00:00:00Z"),
+    $lte: ISODate("2025-12-26T23:59:59Z")
+  }
+})
+
+// Distinct customers
+db.salesorders.distinct("customerName")
 ```
-Query: "Show customer for delivery DEL25110001"
 
-Attempt 1:
-  💭 Thought: "Looking for delivery by name field..."
-  📝 Pipeline: [{"$match": {"name": "DEL25110001"}}]
-  ❌ 0 results - field name was wrong
-  
-Attempt 2:
-  💭 Thought: "name didn't work, schema shows 'deliveryNumber' field..."
-  📝 Pipeline: [{"$match": {"deliveryNumber": "DEL25110001"}}]
-  ✅ 1 result found!
-  
-Output: 
-  *Delivery Number:* DEL25110001
-  *Customer Name:* GRANDWELD LLC
-  *Status:* delivered
-```
+## 🔧 Configuration Options
 
-## 🎯 Intent Detection
-
-The chatbot automatically detects user intent:
-
-| Intent | Trigger Phrases | Behavior |
-|--------|-----------------|----------|
-| Full Details | "full details", "complete info", "everything about" | No `$project`, returns full document |
-| Cross-Collection | "product details for items in", "customer info for" | Uses `$lookup` to join collections |
-| Grouping | "grouped by", "by category", "per customer" | Uses `$group` with proper field naming |
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `MAX_ATTEMPTS` | 5 | Max query retry attempts |
+| `SAMPLE_DOCS_COUNT` | 3 | Docs to sample for schema |
+| `WHITELIST_ENABLED` | true | Enable phone whitelist |
+| `WHATSAPP_WHITELIST` | "" | Comma-separated phone numbers |
+| `PORT` | 5000 | Server port |
+| `DEBUG` | false | Flask debug mode |
 
 ## 🔒 Security Notes
 
 - ⚠️ Never commit `.env` file to git
-- Use environment variables in production
-- Rotate API keys regularly
-- Implement rate limiting for production
-- Validate WhatsApp webhook signatures
+- ✅ Use environment variables in production
+- ✅ Enable whitelist authentication
+- ✅ Rotate API keys regularly
+- ✅ Implement rate limiting for production
+- ✅ Validate WhatsApp webhook signatures
 
 ## 📈 Performance Tips
 
-- Create indexes on frequently queried fields
-- Use `$limit` in aggregation pipelines
-- Enable MongoDB connection pooling
-- Schema discovery is cached automatically
-- Adjust `MAX_ATTEMPTS` based on query complexity (3-5 recommended)
-
-## 📄 Files Description
-
-| File | Description |
-|------|-------------|
-| `chat_4.py` | Main ReAct agent with LangGraph, handles query generation and self-correction |
-| `memory_saver.py` | MongoDB-based persistent memory for LangGraph checkpoints and conversation history |
-| `app.py` | Flask server with WhatsApp webhook integration and REST API endpoints |
-| `.env` | Environment variables (create from template above) |
+1. **Enable caching** - Use `react_agent_fast.py`
+2. **Create MongoDB indexes** - On frequently queried fields
+3. **Use pre-built pipelines** - For common query patterns
+4. **Skip LLM formatting** - For simple results
+5. **Connection pooling** - Already enabled in optimized version
 
 ## 🤝 Contributing
 
@@ -430,9 +591,14 @@ MIT License - feel free to use for personal or commercial projects.
 - [MongoDB](https://mongodb.com/) - Database
 - [Azure OpenAI](https://azure.microsoft.com/en-us/products/ai-services/openai-service) - LLM provider
 - [Flask](https://flask.palletsprojects.com/) - Web framework
+- [WhatsApp Business API](https://business.whatsapp.com/) - Messaging platform
 
 ---
 
 <p align="center">
   <b>Built with ❤️ for making databases conversational</b>
+</p>
+
+<p align="center">
+  <i>Transform your MongoDB into a WhatsApp chatbot in minutes!</i>
 </p>
