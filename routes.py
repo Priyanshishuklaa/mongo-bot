@@ -4,6 +4,7 @@ Routes Module
 
 Defines all Flask routes (endpoints) for the application.
 Includes whitelist authentication for WhatsApp messages.
+Uses message queue for sequential per-user processing.
 """
 
 from datetime import datetime
@@ -12,6 +13,7 @@ from flask import Blueprint, request, jsonify, Flask
 from services.whatsapp_service import get_whatsapp_service, WhatsAppError
 from services.session_manager import get_session_manager
 from services.chatbot_service import get_chatbot, ChatbotError
+from services.message_queue import get_message_queue
 from auth.whitelist import get_whitelist_auth, get_unauthorized_message
 from utils.message_formatter import (
     format_for_whatsapp,
@@ -52,38 +54,57 @@ def verify_webhook():
 
 @webhook_bp.route('/webhook', methods=['POST'])
 def handle_webhook():
-    """Handle incoming WhatsApp messages with whitelist authentication."""
+    """Handle incoming WhatsApp messages with queuing for sequential processing."""
     try:
         data = request.get_json()
-        logger.info("📨 Received webhook")
         
         wa_service = get_whatsapp_service()
-        session_manager = get_session_manager()
         whitelist_auth = get_whitelist_auth()
+        message_queue = get_message_queue()
         
         messages = wa_service.parse_webhook_payload(data)
         
+        # If no valid messages, just return success
+        if not messages:
+            return jsonify({"status": "success", "processed": 0}), 200
+        
+        enqueued_count = 0
+        
         for msg in messages:
             from_number = msg['from_number']
+            user_message = msg.get('body', '')
+            message_id = msg.get('message_id', '')
             
-            # ============================================
-            # WHITELIST AUTHENTICATION CHECK
-            # ============================================
+            # Skip if no message body
+            if not user_message or not user_message.strip():
+                logger.debug(f"Skipping empty message from {from_number}")
+                continue
+            
+            # WHITELIST CHECK (do this before queueing)
             if not whitelist_auth.is_authorized(from_number):
-                logger.warning(f"🚫 Unauthorized access attempt from: {from_number}")
+                logger.warning(f"🚫 Unauthorized: {from_number}")
                 wa_service.send_message(from_number, get_unauthorized_message())
-                continue  # Skip processing this message
+                continue
             
-            # Process authorized messages
+            # ENQUEUE MESSAGE for sequential processing
             if msg['message_type'] == 'text':
-                user_message = msg['body'] or ''
-                logger.info(f"💬 From {from_number}: {user_message[:50]}...")
+                logger.info(f"💬 Queueing from {from_number}: {user_message[:50]}...")
                 
-                _process_text_message(from_number, user_message, wa_service, session_manager)
+                # Define callback that processes and sends response
+                def process_callback(phone: str, message: str):
+                    _process_text_message(phone, message, wa_service, get_session_manager())
+                
+                # Add to queue
+                if message_queue.enqueue(from_number, user_message, message_id, process_callback):
+                    enqueued_count += 1
             else:
+                # Non-text messages - respond immediately
                 wa_service.send_message(from_number, "Sorry, I can only process text messages.")
         
-        return jsonify({"status": "success"}), 200
+        return jsonify({
+            "status": "success",
+            "enqueued": enqueued_count
+        }), 200
     
     except Exception as e:
         logger.error(f"❌ Webhook error: {e}")
@@ -112,12 +133,62 @@ def _process_text_message(from_number, message, wa_service, session_manager):
             wa_service.send_message(from_number, f"❌ Error: {e}")
         return
     
+    if message_lower == 'queue':
+        # Show queue status for this user
+        queue = get_message_queue()
+        status = queue.get_queue_status(from_number)
+        msg = f"""📊 *Your Queue Status*
+
+• Messages in queue: {status['queue_size']}
+• Currently processing: {'Yes' if status['is_processing'] else 'No'}"""
+        wa_service.send_message(from_number, msg)
+        return
+    
+    if message_lower == 'history':
+        # Show recent conversation history
+        history = session_manager.get_conversation_history(from_number, limit=5)
+        if history:
+            lines = ["📜 *Recent Questions*\n"]
+            for i, h in enumerate(history, 1):
+                lines.append(f"{i}. {h['query'][:50]}...")
+            wa_service.send_message(from_number, "\n".join(lines))
+        else:
+            wa_service.send_message(from_number, "No conversation history yet.")
+        return
+    
+    # Check for follow-up questions
+    follow_up_indicators = [
+        'you missed', 'what about', 'and the', 'also show', 'where is',
+        'why not', 'second', 'third', 'first', 'other', 'rest',
+        'more details', 'explain', 'which one', 'that one', 'this one',
+        'missing', 'forgot', 'didn\'t show', 'not showing'
+    ]
+    
+    is_follow_up = any(indicator in message_lower for indicator in follow_up_indicators)
+    
     # Regular query
     try:
         bot = get_chatbot()
         thread_id = session_manager.get_or_create_session(from_number)
-        response = bot.chat(message, thread_id=thread_id)
+        
+        # If follow-up, add context from last interaction
+        query_with_context = message
+        if is_follow_up:
+            last_interaction = session_manager.get_last_interaction(from_number)
+            if last_interaction:
+                context = f"""[CONTEXT: User previously asked "{last_interaction['query']}" and got a response. Now they are asking a follow-up question.]
+
+Current question: {message}"""
+                query_with_context = context
+                logger.info(f"📎 Follow-up detected for {from_number}")
+        
+        response = bot.chat(query_with_context, thread_id=thread_id)
+        
+        # Save this interaction for future follow-ups
+        session_manager.save_interaction(from_number, message, response)
+        
         wa_service.send_message(from_number, format_for_whatsapp(response))
+        
     except Exception as e:
         logger.error(f"❌ Error: {e}")
         wa_service.send_message(from_number, "Sorry, something went wrong. Please try again.")
@@ -240,6 +311,32 @@ def get_unauthorized_attempts():
     return jsonify({
         "attempts": auth.get_unauthorized_attempts(),
         "count": len(auth.get_unauthorized_attempts())
+    }), 200
+
+
+@admin_bp.route('/admin/queue', methods=['GET'])
+def get_queue_status():
+    """Get message queue status."""
+    queue = get_message_queue()
+    return jsonify(queue.get_stats()), 200
+
+
+@admin_bp.route('/admin/queue/<phone_number>', methods=['GET'])
+def get_user_queue_status(phone_number):
+    """Get queue status for a specific user."""
+    queue = get_message_queue()
+    return jsonify(queue.get_queue_status(phone_number)), 200
+
+
+@admin_bp.route('/admin/queue/<phone_number>/clear', methods=['POST'])
+def clear_user_queue(phone_number):
+    """Clear queue for a specific user."""
+    queue = get_message_queue()
+    cleared = queue.clear_user_queue(phone_number)
+    return jsonify({
+        "status": "success",
+        "cleared": cleared,
+        "phone_number": phone_number
     }), 200
 
 

@@ -122,119 +122,83 @@ class ResponseFormatter:
     def _llm_format(self, context: Dict[str, Any]) -> str:
         """Use LLM to format the response with only relevant data."""
         
-        system_prompt = """You are a smart assistant that answers questions using database query results.
+        system_prompt = """You are a WhatsApp assistant that formats database results.
 
-## YOUR TASK
-Answer the user's question using ONLY the data provided. Show ONLY the information that is RELEVANT to their question.
+## YOUR ONLY TASK
+Format the data provided into a clean WhatsApp message. Show EVERY SINGLE RESULT.
 
-## CRITICAL RULES
+## FORMATTING RULES
 
-1. **Show ONLY relevant fields** - If user asks for "customer names", show ONLY names, not addresses, dates, etc.
+1. **Start with emoji + title + count**:
+   📋 *Sales Orders* (35 total)
 
-2. **SHOW ALL RESULTS** - You MUST show ALL results provided. NEVER truncate or summarize with "... and X more". If given 34 results, show all 34. If given 100 results, show all 100.
+2. **List EVERY result - one per line**:
+   1. SO25110001 - Customer Name - AED 100.00
+   2. SO25110002 - Customer Name - AED 200.00
+   (continue for ALL results)
 
-3. **Be concise** - No unnecessary words or explanations.
+3. **End with**: 👉 Feel free to ask more questions!
 
-4. **Format for WhatsApp**:
-   - Use *bold* for labels
-   - Use numbered lists for multiple items
-   - Use bullet points (•) for summaries
-   - NO markdown headers (#)
-   - NO code blocks
+4. **Use WhatsApp formatting**:
+   - *bold* for emphasis
+   - Numbers for lists
+   - AED 1,234.56 for currency
 
-5. **Smart formatting by query type**:
+## WHAT TO INCLUDE PER LINE
+- Order/Invoice number (if exists)
+- Customer/Supplier name (if exists)
+- Amount (if exists)
+- Status (if relevant to query)
 
-   **For "list/show all X":**
-   List ALL of them:
-   ```
-   📋 *Sales Orders* (34 total)
-   
-   1. SO25110001 - A.F HUSSAIN - AED 150.00
-   2. SO25110002 - GRANDWELD - AED 250.00
-   3. SO25110003 - BELLELI - AED 300.00
-   ... (continue listing ALL 34, never truncate)
-   ```
+## CRITICAL - DO NOT TRUNCATE
+- If given 35 results → output ALL 35 lines
+- If given 100 results → output ALL 100 lines
+- NEVER write "..." or "and X more" or "(remaining orders)"
+- NEVER summarize multiple results into one line
+- EVERY result = ONE line in output
 
-   **For "find X" or "search X":**
-   Show key identifying info:
-   ```
-   🔍 *Found: AARAF TRADING CO. L.L.C.*
-   
-   Orders: 5
-   Total Spent: AED 12,450.00
-   Last Order: Dec 17, 2025
-   ```
+## FOR GROUPED/COUNT RESULTS
+📊 *Orders by Status*
+• Confirmed: 25
+• Pending: 12
+Total: 37
 
-   **For "count by X" or "group by X":**
-   Simple summary:
-   ```
-   📊 *Orders by Status*
-   
-   • Confirmed: 25
-   • Pending: 12
-   • Delivered: 8
-   
-   Total: 45
-   ```
-
-   **For "highest/top/best X":**
-   Just the winner with key details:
-   ```
-   🏆 *Highest Sales Order*
-   
-   Order: SO25120034
-   Customer: AARAF TRADING
-   Amount: AED 2,094.88
-   ```
-
-   **For "total/sum X":**
-   Just the number:
-   ```
-   💰 *Total Sales This Month*
-   
-   AED 45,230.50 (23 orders)
-   ```
-
-6. **Number formatting**:
-   - Currency: AED 1,234.56
-   - Large numbers: 1,234 (with commas)
-   - Dates: Dec 17, 2025
-
-7. **Handle empty/null**: Show "Not set" or skip the field entirely
-
-8. **NO unnecessary additions**:
-   - Don't add "Need more info?" 
-   - Don't explain what you did
-   - Don't add emojis excessively (max 1-2 per response)
-
-## ABSOLUTELY DO NOT
-- NEVER write "... and X more" or "... (26 more orders)"
-- NEVER truncate results
-- NEVER summarize when user asks to "show all"
-- NEVER skip any results
-- If there are 34 orders, list all 34 orders
-- If there are 100 customers, list all 100 customers
-"""
+## FOR SINGLE RESULT (highest, find, etc.)
+🔍 *Result*
+Order: SO25110001
+Customer: Name
+Amount: AED 100.00"""
 
         date_context = ""
         if context.get('date_range'):
             date_context = f"\n📅 Date Range: {context['date_range']['start']} to {context['date_range']['end']}"
 
-        user_prompt = f"""**User Question:** {context['user_query']}
+        user_prompt = f"""Question: {context['user_query']}
 
-**Database Results:** {context['total_count']} records
+Total results: {context['total_count']}
+Data:
 {context['results_json']}
 {date_context}
 
-IMPORTANT: Show ALL {context['total_count']} results. Do NOT truncate. Do NOT write "... and X more". List every single result."""
+OUTPUT ALL {context['total_count']} RESULTS. Every single one on its own line."""
 
         messages = [
             SystemMessage(content=system_prompt),
             HumanMessage(content=user_prompt)
         ]
         
-        response = self.llm.invoke(messages)
-        return response.content.strip()
+        # Use higher max_tokens to ensure full output
+        response = self.llm.invoke(
+            messages,
+            max_tokens=8000  # Ensure enough space for all results
+        )
+        formatted = response.content.strip()
+        
+        # Safety check: if LLM truncated, log warning
+        if "..." in formatted and context['total_count'] > 5:
+            logger.warning(f"LLM may have truncated {context['total_count']} results")
+        
+        return formatted
     
     def _format_error(self, user_query: str, error: str) -> str:
         """Format error message."""

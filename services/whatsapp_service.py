@@ -22,6 +22,10 @@ class WhatsAppError(Exception):
 class WhatsAppService:
     """Service class for WhatsApp Business API interactions."""
     
+    # Store processed message IDs to prevent duplicates
+    _processed_messages: set = set()
+    _max_processed_cache = 1000  # Max messages to remember
+    
     def __init__(self):
         self.token = config.whatsapp.token
         self.phone_number_id = config.whatsapp.phone_number_id
@@ -32,6 +36,24 @@ class WhatsAppService:
     def is_configured(self) -> bool:
         """Check if WhatsApp service is properly configured."""
         return bool(self.token and self.phone_number_id)
+    
+    def _is_duplicate_message(self, message_id: str) -> bool:
+        """Check if message was already processed."""
+        if message_id in self._processed_messages:
+            logger.debug(f"Duplicate message ignored: {message_id}")
+            return True
+        
+        # Add to processed set
+        self._processed_messages.add(message_id)
+        
+        # Cleanup old entries if too many
+        if len(self._processed_messages) > self._max_processed_cache:
+            # Remove oldest half
+            to_remove = list(self._processed_messages)[:self._max_processed_cache // 2]
+            for msg_id in to_remove:
+                self._processed_messages.discard(msg_id)
+        
+        return False
     
     def send_message(self, to_phone_number: str, message_text: str) -> Dict[str, Any]:
         """Send a text message via WhatsApp Cloud API."""
@@ -68,33 +90,90 @@ class WhatsAppService:
         return False, "Verification failed"
     
     def parse_webhook_payload(self, data: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """Parse incoming webhook payload to extract messages."""
+        """
+        Parse incoming webhook payload to extract messages.
+        
+        Filters out:
+        - Status updates (delivered, read, sent)
+        - Empty messages
+        - Non-text messages (unless specifically handled)
+        """
         messages = []
         
+        # Validate it's from WhatsApp Business
         if data.get('object') != 'whatsapp_business_account':
+            logger.debug("Ignoring non-WhatsApp payload")
             return messages
         
         for entry in data.get('entry', []):
             for change in entry.get('changes', []):
                 value = change.get('value', {})
                 
-                if 'messages' not in value:
+                # IGNORE STATUS UPDATES (delivered, read, sent, failed)
+                if 'statuses' in value:
+                    logger.debug(f"Ignoring status update: {value.get('statuses', [])}")
                     continue
                 
+                # Only process if 'messages' key exists
+                if 'messages' not in value:
+                    logger.debug("No messages in payload, ignoring")
+                    continue
+                
+                # Get metadata to check it's not from our own number
+                metadata = value.get('metadata', {})
+                our_phone_id = metadata.get('phone_number_id')
+                
                 for msg in value['messages']:
+                    msg_type = msg.get('type')
+                    from_number = msg.get('from')
+                    msg_id = msg.get('id')
+                    
+                    # Skip if no sender (shouldn't happen but safety check)
+                    if not from_number:
+                        logger.debug("Ignoring message with no sender")
+                        continue
+                    
+                    # Skip if message ID is missing
+                    if not msg_id:
+                        logger.debug("Ignoring message with no ID")
+                        continue
+                    
+                    # Skip duplicate messages
+                    if self._is_duplicate_message(msg_id):
+                        continue
+                    
                     parsed = {
-                        'from_number': msg.get('from'),
-                        'message_type': msg.get('type'),
-                        'message_id': msg.get('id'),
+                        'from_number': from_number,
+                        'message_type': msg_type,
+                        'message_id': msg_id,
                         'timestamp': msg.get('timestamp'),
                         'body': None
                     }
                     
-                    if msg.get('type') == 'text':
-                        parsed['body'] = msg.get('text', {}).get('body', '')
+                    # Handle text messages
+                    if msg_type == 'text':
+                        body = msg.get('text', {}).get('body', '').strip()
+                        
+                        # Skip empty messages
+                        if not body:
+                            logger.debug("Ignoring empty text message")
+                            continue
+                        
+                        parsed['body'] = body
+                        messages.append(parsed)
+                        logger.info(f"📩 Message from {from_number}: {body[:50]}...")
                     
-                    messages.append(parsed)
+                    # Handle other message types (image, audio, etc.)
+                    elif msg_type in ['image', 'audio', 'video', 'document', 'sticker']:
+                        parsed['body'] = f"[{msg_type.upper()}]"
+                        messages.append(parsed)
+                        logger.info(f"📩 {msg_type.title()} from {from_number}")
+                    
+                    # Ignore other types (reaction, etc.)
+                    else:
+                        logger.debug(f"Ignoring message type: {msg_type}")
         
+        logger.info(f"📨 Parsed {len(messages)} valid message(s)")
         return messages
 
 
