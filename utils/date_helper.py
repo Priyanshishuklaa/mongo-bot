@@ -3,7 +3,7 @@ Date Helper Module
 ==================
 
 Extracts and calculates date ranges from natural language queries.
-
+  
 Supported patterns:
 - "last N days/weeks/months"
 - "this week/month"

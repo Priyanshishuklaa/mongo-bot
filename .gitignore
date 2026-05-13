@@ -12,5 +12,6 @@ dist/
 *.egg-info/
 # Editor
 .vscode/
+venv
 # macOS
 .DS_Store
